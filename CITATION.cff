@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it using the metadata below."
+title: "ManiSoft: Towards Vision-Language Manipulation for Soft Continuum Robotics"
+type: software
+version: 0.0.1
+authors:
+  - family-names: "Wei"
+    given-names: "Ziyu"
+  - family-names: "Wang"
+    given-names: "Luting"
+  - family-names: "Gao"
+    given-names: "Chen"
+  - family-names: "Wen"
+    given-names: "Li"
+  - family-names: "Liu"
+    given-names: "Si"
+license: "MIT"
+url: "https://github.com/jobswei/ManiSoft"
+repository-code: "https://github.com/jobswei/ManiSoft"
+abstract: "ManiSoft is a simulation platform and benchmark for soft robotic manipulation, providing standardized environments, datasets, and unified evaluation protocols."

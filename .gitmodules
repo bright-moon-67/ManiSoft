@@ -1,0 +1,6 @@
+[submodule "third_party/pyelastica"]
+	path = third_party/pyelastica
+	url = https://github.com/GazzolaLab/PyElastica.git
+[submodule "third_party/liegroups"]
+	path = third_party/liegroups
+	url = https://github.com/utiasSTARS/liegroups.git

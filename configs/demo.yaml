@@ -1,0 +1,106 @@
+backend:
+  dt: 0.0002
+  enable_damping: true
+  enable_friction: true
+  enable_gravity: true
+  fix_robot_end: true
+  type: ManiSoftSimBackend
+environment:
+  max_step: 20000
+  update_interval: 7
+renderer:
+  cameras:
+  - name: third
+    fov: 60
+    look_at_position:
+    - 0
+    - 0
+    - 0.3
+    position:
+    - 0
+    - 1.6
+    - 1.6
+  resolution:
+  - 960
+  - 640
+  render_border:
+  - 0.2
+  - 0.8
+  - 0.1
+  - 1.0
+  has_wall: true
+  light_energy: 500
+  light_position:
+  - 0
+  - 0
+  - 2
+  light_rotation:
+  - 0.0
+  - 0.0
+  - 0.0
+  plane_rotation:
+  - 0.0
+  - 0.0
+  - 0.0
+  plane_texture: assets/textures/rustic_floor.png
+  wall_texture: assets/textures/gray_wall.png
+softrobot:
+  asset: softrobot
+  size:
+  - -1
+  - -0.8
+  damping_constant: 7
+  density: 1000
+  direction:
+  - 0
+  - 0
+  - 1
+  length: 1
+  normal:
+  - 1
+  - 0
+  - 0
+  num_elements: 20
+  poisson_ratio: 0.5
+  radius: 0.05
+  start:
+  - 0
+  - 0
+  - 0
+  youngs_modulus: 10000000.0
+  gripper: ARX_X5
+objects:
+- asset: table
+  position:
+  - 0
+  - 0.5
+  - 0.195
+  rotation:
+  - 0
+  - 0
+  - 0
+  size:
+  - 1.2
+  - 0.6
+  - 0.39
+  density: 500
+  k: 0
+  nu: 0
+  collision_tolerance: 0.002
+- asset: bottle17
+  position:
+  - -0.2978224286059305
+  - 0.33947502122550494
+  - 0.4136566266680935
+  rotation:
+  - 0
+  - 0
+  - 0
+  size:
+  - -0.08448000000000001
+  - -0.08448000000000001
+  - -0.08448000000000001
+  density: 10
+  k: 10000
+  nu: 30
+  collision_tolerance: 0.002

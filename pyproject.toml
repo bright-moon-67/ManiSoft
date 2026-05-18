@@ -1,0 +1,179 @@
+[build-system]
+requires = ['setuptools>=61', 'wheel']
+build-backend = 'setuptools.build_meta'
+
+[project]
+name = 'manisoft'
+version = '0.0.1'
+description = 'ManiSoft'
+readme = 'README.md'
+requires-python = '>=3.11'
+dependencies = [
+    'torch==2.5.1',
+    'torchvision==0.20.1',
+    'torchaudio==2.5.1',
+    'einops',
+    'zarr==3.1.3',
+    'robomimic==0.2.0',
+    'diffusers==0.35.2',
+    'transformers==4.53.2',
+    'pyyaml==6.0.2',
+    'numba==0.61.0',
+    'numcodecs==0.10.2',
+    'zarr==2.12.0',
+    'scipy==1.15.2',
+    'pyvista==0.45.2',
+    'vtk==9.4.2',
+    'bpy==4.4.0',
+    'trimesh==4.6.8',
+    'gymnasium==1.1.1',
+    'moviepy==2.2.1',
+    'accelerate==1.8.1',
+    'sentencepiece==0.2.0',
+    'protobuf==6.31.1',
+    'wandb==0.22.2',
+    'mujoco==3.3.5',
+    'stable_baselines3==2.6.0',
+    'future',
+    'numpy==1.26.0',
+]
+classifiers = [
+    'Programming Language :: Python :: 3',
+    'License :: OSI Approved :: Apache Software License',
+    'Operating System :: OS Independent',
+]
+
+[project.license]
+file = 'LICENSE'
+
+[[project.authors]]
+name = 'Ziyu Wei'
+email = 'weiziyu99@gmail.com'
+
+[project.urls]
+Homepage = 'https://github.com/jobswei/ManiSoft'
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+include = ['manisoft*']
+
+[tool.autoflake]
+in-place = true
+
+[tool.yapf]
+allow_split_before_dict_value = false
+coalesce_brackets = true
+dedent_closing_brackets = true
+split_arguments_when_comma_terminated = true
+split_complex_comprehension = true
+split_before_arithmetic_operator = true
+
+[tool.isort]
+extra_standard_library = [
+    'typing_extensions',
+]
+profile = 'hug'
+src_paths = [
+    'manisoft',
+]
+line_length = 79
+multi_line_output = 3
+
+[tool.pydocstyle]
+convention = 'google'
+add-ignore = 'D100,D101,D102,D103,D104,D105,D106,D107'
+
+[tool.mypy]
+files = [
+    'manisoft',
+]
+plugins = 'numpy.typing.mypy_plugin'
+
+[[tool.mypy.overrides]]
+module = [
+    'scipy.*',
+    'transformers.*',
+]
+ignore_missing_imports = true
+
+[tool.codespell]
+write-changes = true
+
+[tool.pytest.ini_options]
+testpaths = 'manisoft'
+addopts = '--doctest-modules'
+
+[tool.coverage.run]
+branch = true
+command_line = '-m pytest'
+source = [
+    'manisoft',
+]
+
+[tool.coverage.report]
+exclude_lines = [
+    'pragma: no cover',
+
+    'def __repr__',
+    'def \w+_cli\(\)',
+
+    'raise AssertionError',
+    'raise NotImplementedError',
+
+    'if __name__ == .__main__.:',
+
+    'class .*\(.*\bProtocol\b.*\):',
+    '@(abc\.)?abstractmethod',
+    '@overload',
+]
+
+[tool.commitizen]
+name = 'cz_conventional_commits'
+version = "0.0.1"
+tag_format = 'v$version'
+version_files = [
+    'pyproject.toml:^version',
+    'manisoft/__init__.py:^__version__',
+]
+
+[tool.pylint.'messages control']
+disable = [
+    'attribute-defined-outside-init',
+    'cyclic-import',
+    'design',
+    'eval-used',
+    'exec-used',
+    'fixme',
+    'import-outside-toplevel',
+    'missing-module-docstring',
+    'missing-class-docstring',
+    'missing-function-docstring',
+    'not-callable',
+    'protected-access',
+    'unspecified-encoding',
+    'unused-argument',
+    'use-dict-literal',
+    'use-list-literal',
+]
+enable = [
+    'useless-suppression',
+]
+
+[tool.pylint.typecheck]
+generated-members = [
+    'numpy.*',
+    'scipy.*',
+    'matplotlib.*',
+]
+
+[tool.pylint.format]
+expected-line-ending-format = 'LF'
+max-line-length = 79
+
+[tool.bandit]
+skips = [
+    'B101',
+    'B614',
+]
