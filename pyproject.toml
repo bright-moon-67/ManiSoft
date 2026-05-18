@@ -51,7 +51,7 @@ name = 'Ziyu Wei'
 email = 'weiziyu99@gmail.com'
 
 [project.urls]
-Homepage = 'https://github.com/jobswei/ManiSoft'
+Homepage = 'https://github.com/buaa-colalab/ManiSoft'
 
 [tool.setuptools]
 include-package-data = true

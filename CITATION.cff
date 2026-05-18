@@ -15,6 +15,6 @@ authors:
   - family-names: "Liu"
     given-names: "Si"
 license: "MIT"
-url: "https://github.com/jobswei/ManiSoft"
-repository-code: "https://github.com/jobswei/ManiSoft"
+url: "https://github.com/buaa-colalab/ManiSoft"
+repository-code: "https://github.com/buaa-colalab/ManiSoft"
 abstract: "ManiSoft is a simulation platform and benchmark for soft robotic manipulation, providing standardized environments, datasets, and unified evaluation protocols."

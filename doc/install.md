@@ -3,7 +3,7 @@
 # Installation
 
 ```bash
-git clone https://github.com/jobswei/ManiSoft.git
+git clone https://github.com/buaa-colalab/ManiSoft.git
 cd ManiSoft
 git submodule update --init --recursive
 ```
