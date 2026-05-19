@@ -7,7 +7,7 @@
 [Ziyu Wei](https://scholar.google.com/citations?user=cKny1EMAAAAJ&hl=en&oi=ao)\*, [Luting Wang](https://scholar.google.com/citations?user=-TokIr8AAAAJ&hl=en&oi=ao)\*,  [Chen Gao](https://scholar.google.com/citations?user=n5i2mAMAAAAJ&hl=en), [Li Wen](https://scholar.google.com/citations?hl=en&user=u86Pm9UAAAAJ), [Si Liu](https://scholar.google.com/citations?user=-QtVtNEAAAAJ&hl=en&oi=ao)
 
 <a href='https://buaa-colalab.github.io/ManiSoft'><img src='https://img.shields.io/badge/Project-Page-Green'></a>
-<a href="https://arxiv.org/abs/xxxxx"><img src="https://img.shields.io/badge/ArXiv-xxxx-red" alt="ArXiv"></a>
+<a href="https://arxiv.org/abs/2605.18617"><img src="https://img.shields.io/badge/ArXiv-2605.18617-red" alt="ArXiv"></a>
 <a href='https://huggingface.co/datasets/JobsWei/ManiSoft'><img src='https://img.shields.io/badge/Dataset-Huggingface-blue'></a> 
 <a href='https://modelscope.cn/datasets/JobsWei/ManiSoft'><img src='https://img.shields.io/badge/Dataset-modelscope-purple'></a> 
 

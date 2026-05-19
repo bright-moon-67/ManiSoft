@@ -14,7 +14,26 @@ authors:
     given-names: "Li"
   - family-names: "Liu"
     given-names: "Si"
-license: "MIT"
-url: "https://github.com/buaa-colalab/ManiSoft"
+url: "https://arxiv.org/abs/2605.18617"
 repository-code: "https://github.com/buaa-colalab/ManiSoft"
-abstract: "ManiSoft is a simulation platform and benchmark for soft robotic manipulation, providing standardized environments, datasets, and unified evaluation protocols."
+license: "MIT"
+preferred-citation:
+  type: article
+  title: "ManiSoft: Towards Vision-Language Manipulation for Soft Continuum Robotics"
+  authors:
+    - family-names: "Wei"
+      given-names: "Ziyu"
+    - family-names: "Wang"
+      given-names: "Luting"
+    - family-names: "Gao"
+      given-names: "Chen"
+    - family-names: "Wen"
+      given-names: "Li"
+    - family-names: "Liu"
+      given-names: "Si"
+  journal: "arXiv preprint arXiv:2605.18617"
+  year: 2026
+  url: "https://arxiv.org/abs/2605.18617"
+  identifiers:
+    - type: arxiv
+      value: "2605.18617"
