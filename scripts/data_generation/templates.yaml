@@ -1,0 +1,93 @@
+COLL:
+- Place the <object> into the plastic box.
+- Set the <object> inside the plastic container.
+- Put the <object> into the plastic case.
+- Pick up the <object> and place it in the storage box.
+- Lift the <object> and set it into the storage container.
+- Grab the <object> and put it inside the storage case.
+- Store the <object> away properly.
+- Tuck the <object> into storage.
+- Put the <object> into storage.
+- Place the <object> in the plastic box and keep it steady.
+- Set the <object> into the plastic container, ensuring it stays stable.
+- Put the <object> in the plastic case while keeping it balanced.
+- Lay the <object> into the plastic box gently.
+- Position the <object> inside the plastic container.
+- Insert the <object> into the plastic box.
+- Take hold of the <object> and place it in the storage box.
+- Pick the <object> up and set it in the storage container.
+- Grasp the <object> and put it into the storage case.
+- Stow the <object> for storage.
+- Keep the <object> in storage.
+- Tuck away the <object> into storage.
+- Set the <object> in the plastic box and maintain its stability.
+- Place the <object> into the plastic container, keeping it steady.
+- Put the <object> in the plastic case and ensure it remains balanced.
+ALN:
+- Move <object> to the gray area, making sure its direction aligns with the area's
+  orientation.
+- Shift <object> into the grey region, ensuring its direction matches the area's direction.
+- Transfer <object> to the gray section, with its orientation corresponding to the
+  area's alignment.
+- Relocate <object> to the gray area, keeping its direction in line with the area's
+  orientation.
+- Position <object> in the grey region, ensuring its direction aligns with the area's
+  own.
+- Pick up <object> and move it to the gray area, aligning its direction with the area's
+  orientation and making sure it doesn't tip over.
+- Lift <object> and place it in the grey region, matching its direction to the area's
+  and ensuring it won't topple.
+- Grasp <object>, transfer it to the gray area, align its direction with the area's,
+  and prevent it from falling over.
+- Take hold of <object>, move it to the grey section, make its direction match the
+  area's, and ensure it stays upright.
+- Pick up <object>, shift it into the gray area, align its orientation with the area's,
+  and guarantee it doesn't topple.
+- Pick up <object> and place it according to the gray area's position and direction,
+  keeping it stable.
+- Lift <object> and position it in line with the grey region's location and orientation,
+  ensuring it stays steady.
+- Grasp <object> and set it following the gray area's position and direction, maintaining
+  its stability.
+- Take hold of <object> and place it to match the grey section's location and orientation,
+  making sure it's stable.
+- Pick up <object> and position it according to the gray area's position and direction,
+  ensuring it remains steady.
+STK:
+- Tidy up the tableware.
+- Organize the eating utensils.
+- Put the tableware in order.
+- Neaten up the dishes and cutlery.
+- Arrange the tableware neatly.
+- Stack the tableware in order of size.
+- Pile up the eating utensils by size.
+- Stack the dishes and cutlery from smallest to largest.
+- Heap the tableware in size sequence.
+- Arrange the tableware in stacks sorted by size.
+- Tidy up the bowls.
+- Organize the bowls neatly.
+- Put the bowls in order.
+- Neaten the bowls up.
+- Arrange the bowls properly.
+- Stack the bowls by size.
+- Pile the bowls up in order of size.
+- Stack the bowls from smallest to largest.
+- Heap the bowls in size sequence.
+- Arrange the bowls in stacks sorted by size.
+- Place the small bowl inside the bigger bowl.
+- Set the smaller bowl into the larger bowl.
+- Fit the small bowl into the bigger one.
+- Put the smaller bowl inside the larger bowl.
+- Nest the small bowl inside the larger bowl.
+- Pick up the smaller bowl, and then put it in the bigger one.
+ARR:
+- "Please place the <objectA> to the left side of the <objectB>."
+- "Position the <objectA> on the <objectB>'s left."
+- "Put the <objectA> immediately to the left of the <objectB>."
+- "When organizing the space, place the <objectA> on the left of the <objectB> first."
+- "For the arrangement task, position the <objectA> to the left side of the <objectB>."
+- "To complete the setup, put the <objectA> directly on the left of the <objectB>."
+- "Place the <objectA> steadily on the left position relative to the <objectB>."
+- "Move the <objectA> and set it down on the left of the <objectB>."
+- "Arrange the <objectA> so it sits on the left of the <objectB>."
+- "Set the <objectA> in the left area next to the <objectB>."

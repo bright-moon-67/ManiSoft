@@ -9,7 +9,7 @@ class BackendConfig:
     enable_friction: bool = True
     enable_gravity: bool = True
     fix_robot_end: bool = True
-    type: str = "ElasticaMujocoForceExchangeBackend"
+    type: str = "ManiSoftSimBackend"
 
 
 @dataclass
