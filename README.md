@@ -26,6 +26,7 @@ ManiSoft is a simulation platform and benchmark for soft robotic manipulation, d
 </p>
 
 ## 📰 News
+* **[2026.07.29]** 🚀 The code for [data generation](doc/data_generation.md) and [RL executor training](doc/rl_train.md) is now open source!
 * **[2026.05.19]** 📄 Our paper is now available on [arXiv](https://arxiv.org/abs/2501.08282).
 * **[2026.05.19]** 🎉 Release our [code](https://github.com/buaa-colalab/ManiSoft) and [benchmark](https://huggingface.co/datasets/JobsWei/ManiSoft).
 * **[2026.04.30]** 🎉 Our paper has been accepted by ICML 2026! 

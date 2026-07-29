@@ -26,6 +26,8 @@ ManiSoft 是一个面向软体机械臂操作的仿真平台与 Benchmark，旨�
 </p>
 
 ## 📰 News
+
+* **[2026.07.29]** 🚀 [数据生成](doc/data_generation_ch.md) 和 [RL Executor 训练](doc/rl_train_ch.md) 代码现已开源！
 * **[2026.05.19]** 📄 Our paper is now available on [arXiv](https://arxiv.org/abs/2501.08282).
 * **[2026.05.19]** 🎉 Release our [code](https://github.com/buaa-colalab/ManiSoft) and [benchmark](https://huggingface.co/datasets/JobsWei/ManiSoft).
 * **[2026.04.30]** 🎉 Our paper has been accepted by ICML 2026! 

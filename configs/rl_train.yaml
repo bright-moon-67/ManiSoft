@@ -1,0 +1,45 @@
+backend:
+  dt: 0.0002
+  enable_damping: true
+  enable_friction: false
+  enable_gravity: false
+  fix_robot_end: true
+  type: ManiSoftSimBackend
+environment:
+  type: TargetPoseTrainEnv
+  max_step: 10000
+  update_interval: 7
+  boundary: [[-0.3, 0, 0.0, 0.5, 0.4, 0.6, 180, 270, 0, 0, -5, 90], [0, 0.3, 0.0,
+      0.5, 0.4, 0.6, 180, 270, 0, 0, -90, 5]]
+  muscle_scale: 75
+  global_weight: 1.0
+  relative_weight: 0.2
+  reward_change_threshold: 0.0
+  reward_change_weight: 0.0
+  gym:
+    action_space_range: [-1.0, 1.0]
+    action_space_shape: [18]
+    observation_space_range: [-np.inf, np.inf]
+    observation_space_shape: [52]
+
+softrobot:
+  damping_constant: 7
+  density: 1000
+  direction:
+  - 0.0
+  - 0.0
+  - 1.0
+  gripper: ARX_X5
+  length: 1.0
+  normal:
+  - 1.0
+  - 0.0
+  - 0.0
+  num_elements: 20
+  poisson_ratio: 0.5
+  radius: 0.05
+  start:
+  - 0.0
+  - 0.0
+  - 0.0
+  youngs_modulus: 10000000.0
