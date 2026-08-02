@@ -214,7 +214,9 @@ class Renderer:
 
         # scene settings
         scene = bpy.context.scene
-        scene.render.engine = 'BLENDER_EEVEE_NEXT'  # Use Eevee engine
+        scene.render.engine = 'CYCLES'  # Headless server rendering
+        scene.cycles.device = 'CPU'
+        scene.cycles.samples = 16
         scene.eevee.use_gtao = True  # Enable AO. (AO is off by default)
         scene.render.image_settings.file_format = 'PNG'  # Save format png
         scene.render.image_settings.color_mode = 'RGB'  # Save RGB channels,

@@ -246,10 +246,10 @@ if __name__ == "__main__":
         # ========== render =========== #
         visual_dir = local_trajectory_dir / "visual"
         visual_dir.mkdir(parents=True, exist_ok=True)
-        env.render(visual_dir, 1)
-        create_video(
-            visual_dir / "third",
-            visual_dir / "third.mp4",
-            fps=60,
-        )
+        # env.render(visual_dir, 1)
+        # create_video(
+        #     visual_dir / "third",
+        #     visual_dir / "third.mp4",
+        #     fps=60,
+        # )
         success_num += 1
