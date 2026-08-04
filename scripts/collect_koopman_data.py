@@ -3,6 +3,7 @@
 import argparse
 import gc
 import json
+import time
 from pathlib import Path
 
 import numpy as np
@@ -194,6 +195,21 @@ def write_metadata(path: Path, metadata: dict) -> None:
         json.dump(metadata, file, indent=2, ensure_ascii=False)
 
 
+def update_live_viewer(
+    viewer,
+    state: SoftRobotState,
+    frame_start: float,
+    control_dt: float,
+    refresh: bool,
+) -> None:
+    """Refresh the VNC viewer and keep live collection near real time."""
+    if refresh and not viewer.sync(state.element_positions):
+        raise RuntimeError("live viewer was closed")
+    remaining = control_dt - (time.perf_counter() - frame_start)
+    if remaining > 0:
+        time.sleep(remaining)
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Collect 50 Hz free-motion Koopman transitions."
@@ -215,6 +231,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--muscle-torque-scale", type=float, default=75.0)
     parser.add_argument("--min-tip-height", type=float, default=0.15)
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        help="Show a live MuJoCo window and collect near real time.",
+    )
+    parser.add_argument(
+        "--viewer-fps",
+        type=float,
+        default=50.0,
+        help="Maximum live-view refresh rate; control remains at 50 Hz.",
+    )
     return parser.parse_args()
 
 
@@ -226,9 +253,10 @@ def main() -> None:
         args.episode_seconds <= 0
         or args.settle_seconds < 0
         or args.control_hz <= 0
+        or args.viewer_fps <= 0
     ):
         raise ValueError(
-            "episode-seconds/control-hz must be positive and "
+            "episode-seconds/control-hz/viewer-fps must be positive and "
             "settle-seconds must be non-negative"
         )
 
@@ -245,6 +273,7 @@ def main() -> None:
     if num_steps < 2:
         raise ValueError("each episode must contain at least two transitions")
     control_dt = 1.0 / args.control_hz
+    viewer_interval = max(1, round(args.control_hz / args.viewer_fps))
     metadata = None
     episode_amplitudes = []
 
@@ -265,6 +294,25 @@ def main() -> None:
         check_ground_clearance(initial_soft_state, args.min_tip_height)
         layout = state_layout(initial_soft_state)
 
+        viewer = None
+        if args.live:
+            from manisoft.backend import ManiSoftSimBackend
+            from manisoft.visualize.mujoco_viewer import (
+                SoftRobotMujocoViewer,
+            )
+
+            backend = env.backend
+            if not isinstance(backend, ManiSoftSimBackend):
+                raise TypeError(
+                    "--live requires backend.type=ManiSoftSimBackend"
+                )
+            viewer = SoftRobotMujocoViewer(
+                backend.mujoco_model,
+                backend.mujoco_data,
+                backend.softrobot_radius,
+            ).launch()
+            viewer.sync(initial_soft_state.element_positions)
+
         muscle = SplineMuscle(
             robot_length=float(configs["softrobot"]["length"]),
             robot_num_elements=int(configs["softrobot"]["num_elements"]),
@@ -277,8 +325,19 @@ def main() -> None:
             return muscle.evaluate(element_lengths)
 
         settle_steps = round(args.settle_seconds * args.control_hz)
-        for _ in range(settle_steps):
+        for settle_index in range(settle_steps):
+            frame_start = time.perf_counter()
             env.step_with_torque_callback(current_torque)
+            if viewer is not None:
+                _, live_state = env.get_state(has_image=False)
+                check_ground_clearance(live_state, args.min_tip_height)
+                update_live_viewer(
+                    viewer,
+                    live_state,
+                    frame_start,
+                    control_dt,
+                    settle_index % viewer_interval == 0,
+                )
 
         _, initial_soft_state = env.get_state(has_image=False)
         check_ground_clearance(initial_soft_state, args.min_tip_height)
@@ -306,6 +365,8 @@ def main() -> None:
                 "completed_episodes": 0,
                 "seed": args.seed,
                 "min_tip_height": args.min_tip_height,
+                "live_view": args.live,
+                "viewer_fps": args.viewer_fps if args.live else None,
                 "amplitude_levels": AMPLITUDE_LEVELS.tolist(),
                 "episode_peak_amplitudes": episode_amplitudes,
                 "action_description": (
@@ -331,6 +392,7 @@ def main() -> None:
         current_state = initial_state
 
         for step_index, flat_action in enumerate(actions):
+            frame_start = time.perf_counter()
             action = flat_action.reshape(6, 3)
             muscle.set_activation(action)
             states[step_index] = current_state
@@ -339,6 +401,14 @@ def main() -> None:
             check_ground_clearance(soft_state, args.min_tip_height)
             current_state = flatten_state(soft_state)
             next_states[step_index] = current_state
+            if viewer is not None:
+                update_live_viewer(
+                    viewer,
+                    soft_state,
+                    frame_start,
+                    control_dt,
+                    step_index % viewer_interval == 0,
+                )
 
         if not np.isfinite(states).all() or not np.isfinite(next_states).all():
             raise ValueError(f"episode {episode_id} contains NaN or Inf")
@@ -358,6 +428,8 @@ def main() -> None:
             f"transitions={num_steps} | peak={peak_amplitude:.2f}"
         )
 
+        if viewer is not None:
+            viewer.close()
         del muscle, env
         gc.collect()
 
