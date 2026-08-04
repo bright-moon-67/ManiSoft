@@ -11,7 +11,7 @@ import numpy as np
 from manisoft.backend.base import SoftRobotState
 from manisoft.envs import VisionLanguageManipulationEnvironment
 from manisoft.muscle import SplineMuscle
-from manisoft.utils import load_yaml
+from manisoft.utils import Rotation, load_yaml
 
 
 AMPLITUDE_LEVELS = np.array([0.15, 0.30, 0.50, 0.70])
@@ -20,43 +20,88 @@ MODE_WEIGHTS = np.array([1.0, 0.8, 0.6, 0.35, 0.2, 0.12])
 AXIS_WEIGHTS = np.array([1.0, 1.0, 0.65])
 
 
-def flatten_state(state: SoftRobotState) -> np.ndarray:
-    """Flatten the complete soft-rod mechanical state into one vector."""
-    parts = (
-        np.asarray(state.element_positions, dtype=np.float32).reshape(-1),
-        np.asarray(state.element_velocities, dtype=np.float32).reshape(-1),
-        np.asarray(state.element_directors, dtype=np.float32).reshape(-1),
-        np.asarray(
-            state.element_angular_velocities, dtype=np.float32
-        ).reshape(-1),
+def compact_state(
+    state: SoftRobotState,
+    previous_quaternion: np.ndarray | None = None,
+) -> np.ndarray:
+    """Build the 41-D compact ManiSoft soft-robot observation."""
+    positions = np.asarray(state.element_positions, dtype=np.float32)
+    velocities = np.asarray(state.element_velocities, dtype=np.float32)
+    directors = np.asarray(state.element_directors, dtype=np.float64)
+
+    if positions.shape != (21, 3):
+        raise ValueError(
+            "41-D compact state requires 20 elements/21 position nodes; "
+            f"got positions with shape {positions.shape}"
+        )
+    if velocities.shape != positions.shape:
+        raise ValueError(
+            "soft-robot velocities must match position shape; "
+            f"got {velocities.shape} and {positions.shape}"
+        )
+    if directors.shape != (20, 3, 3):
+        raise ValueError(
+            "41-D compact state requires directors with shape (20, 3, 3); "
+            f"got {directors.shape}"
+        )
+
+    # Match the existing ManiSoft SAC/AC-MPC convention: sample nodes
+    # 0, 2, ..., 20, then flatten coordinate-major (all x, all y, all z).
+    compact_positions = positions[::2].transpose(1, 0).reshape(-1)
+
+    tip_velocity = velocities[-1]
+    tip_speed = float(np.linalg.norm(tip_velocity))
+    if tip_speed > 1e-8:
+        tip_velocity_direction = tip_velocity / tip_speed
+    else:
+        tip_velocity_direction = np.zeros(3, dtype=np.float32)
+
+    tip_quaternion = np.asarray(
+        Rotation.from_directions(directors[-1]).to_wxyz(),
+        dtype=np.float32,
     )
-    vector = np.concatenate(parts)
-    if not np.isfinite(vector).all():
-        raise ValueError("soft-robot state contains NaN or Inf")
-    return vector
+    if (
+        previous_quaternion is not None
+        and np.dot(previous_quaternion, tip_quaternion) < 0
+    ):
+        tip_quaternion *= -1
+
+    observation = np.concatenate((
+        compact_positions,
+        np.array([tip_speed], dtype=np.float32),
+        tip_velocity_direction.astype(np.float32, copy=False),
+        tip_quaternion,
+    )).astype(np.float32, copy=False)
+    if observation.shape != (41,):
+        raise ValueError(
+            f"compact soft-robot state must have shape (41,), got "
+            f"{observation.shape}"
+        )
+    if not np.isfinite(observation).all():
+        raise ValueError("compact soft-robot state contains NaN or Inf")
+    return observation
 
 
-def state_layout(state: SoftRobotState) -> dict:
-    """Describe the slices stored in the flattened state vector."""
-    fields = (
-        ("positions", np.asarray(state.element_positions)),
-        ("velocities", np.asarray(state.element_velocities)),
-        ("directors", np.asarray(state.element_directors)),
-        (
-            "angular_velocities",
-            np.asarray(state.element_angular_velocities),
-        ),
-    )
-    result = {}
-    start = 0
-    for name, values in fields:
-        stop = start + values.size
-        result[name] = {
-            "slice": [start, stop],
-            "shape": list(values.shape),
-        }
-        start = stop
-    return result
+def state_layout() -> dict:
+    """Describe the slices stored in the 41-D compact observation."""
+    return {
+        "compact_positions": {
+            "slice": [0, 33],
+            "shape": [3, 11],
+            "description": (
+                "nodes 0,2,...,20 flattened coordinate-major"
+            ),
+        },
+        "tip_speed": {"slice": [33, 34], "shape": [1]},
+        "tip_velocity_direction": {
+            "slice": [34, 37],
+            "shape": [3],
+        },
+        "tip_quaternion_wxyz": {
+            "slice": [37, 41],
+            "shape": [4],
+        },
+    }
 
 
 def check_ground_clearance(
@@ -292,7 +337,7 @@ def main() -> None:
         env.place()
         _, initial_soft_state = env.get_state(has_image=False)
         check_ground_clearance(initial_soft_state, args.min_tip_height)
-        layout = state_layout(initial_soft_state)
+        layout = state_layout()
 
         viewer = None
         if args.live:
@@ -341,16 +386,21 @@ def main() -> None:
 
         _, initial_soft_state = env.get_state(has_image=False)
         check_ground_clearance(initial_soft_state, args.min_tip_height)
-        initial_state = flatten_state(initial_soft_state)
+        initial_state = compact_state(initial_soft_state)
 
         if metadata is None:
             metadata = {
-                "schema_version": 1,
+                "schema_version": 2,
                 "transition_fields": [
                     "state", "action", "next_state"
                 ],
                 "state_dim": int(initial_state.size),
                 "state_layout": layout,
+                "state_description": (
+                    "41-D ManiSoft compact soft-robot observation: "
+                    "33 sampled-node positions, tip speed, 3-D tip velocity "
+                    "direction, and wxyz tip quaternion"
+                ),
                 "action_shape": [6, 3],
                 "action_dim": 18,
                 "physics_dt": physics_dt,
@@ -399,7 +449,10 @@ def main() -> None:
             env.step_with_torque_callback(current_torque)
             _, soft_state = env.get_state(has_image=False)
             check_ground_clearance(soft_state, args.min_tip_height)
-            current_state = flatten_state(soft_state)
+            current_state = compact_state(
+                soft_state,
+                previous_quaternion=current_state[-4:],
+            )
             next_states[step_index] = current_state
             if viewer is not None:
                 update_live_viewer(
