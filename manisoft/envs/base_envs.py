@@ -1,6 +1,6 @@
 from multiprocessing import Pipe, Process
 from pathlib import Path
-from typing import Callable, Iterable, Protocol, Self
+from typing import Callable, Iterable, Protocol, Self, Sequence
 
 import gymnasium as gym
 import numpy as np
@@ -172,6 +172,26 @@ class BaseEnvironment:
             - The torque to be applied to the soft robot.
         """
         for _ in range(self.update_interval):
+            self._backend.step(torque)
+            self.current_step += 1
+
+    def step_with_torque_callback(
+        self,
+        torque_callback: Callable[
+            [Sequence[float]], npt.NDArray[np.float64]
+        ],
+    ) -> None:
+        """Advance one control period while refreshing torque every substep.
+
+        The control command represented by ``torque_callback`` is held for
+        ``update_interval`` physics steps. The callback receives the current
+        element lengths before every physics step, so the distributed torque
+        can be refreshed without materializing the complete robot state.
+        """
+        for _ in range(self.update_interval):
+            torque = torque_callback(
+                self._backend.softrobot_element_lengths
+            )
             self._backend.step(torque)
             self.current_step += 1
 

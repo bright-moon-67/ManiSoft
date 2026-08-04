@@ -1,7 +1,7 @@
 __all__ = ["BaseBackend"]
 
 from abc import ABC, abstractmethod
-from typing import NamedTuple
+from typing import NamedTuple, Sequence
 
 from ..arguments import Vector3D
 
@@ -42,6 +42,12 @@ class BaseBackend(ABC):
     def step(self, torque: list[Vector3D]) -> None:
         """Performs a simulation step with the given torque."""
         raise NotImplementedError("Subclasses must implement this method.")
+
+    @property
+    @abstractmethod
+    def softrobot_element_lengths(self) -> Sequence[float]:
+        """Return the current soft-robot element lengths."""
+        raise NotImplementedError
 
     @abstractmethod
     def pick(self, object_index: int, tolerance: float) -> bool:

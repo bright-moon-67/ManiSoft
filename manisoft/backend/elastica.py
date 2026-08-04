@@ -1005,6 +1005,10 @@ class ElasticaBackend(
         return list(map(tuple, element_positions.transpose(1, 0).tolist()))
 
     @property
+    def softrobot_element_lengths(self) -> np.ndarray:
+        return self._softrobot.lengths
+
+    @property
     def softrobot_state(self) -> SoftRobotState:
         """
         Get the state of the soft robot.

@@ -1,0 +1,371 @@
+"""Collect free-motion transitions for Koopman dynamics training."""
+
+import argparse
+import gc
+import json
+from pathlib import Path
+
+import numpy as np
+
+from manisoft.backend.base import SoftRobotState
+from manisoft.envs import VisionLanguageManipulationEnvironment
+from manisoft.muscle import SplineMuscle
+from manisoft.utils import load_yaml
+
+
+AMPLITUDE_LEVELS = np.array([0.15, 0.30, 0.50, 0.70])
+AMPLITUDE_PROBABILITIES = np.array([0.15, 0.30, 0.35, 0.20])
+MODE_WEIGHTS = np.array([1.0, 0.8, 0.6, 0.35, 0.2, 0.12])
+AXIS_WEIGHTS = np.array([1.0, 1.0, 0.65])
+
+
+def flatten_state(state: SoftRobotState) -> np.ndarray:
+    """Flatten the complete soft-rod mechanical state into one vector."""
+    parts = (
+        np.asarray(state.element_positions, dtype=np.float32).reshape(-1),
+        np.asarray(state.element_velocities, dtype=np.float32).reshape(-1),
+        np.asarray(state.element_directors, dtype=np.float32).reshape(-1),
+        np.asarray(
+            state.element_angular_velocities, dtype=np.float32
+        ).reshape(-1),
+    )
+    vector = np.concatenate(parts)
+    if not np.isfinite(vector).all():
+        raise ValueError("soft-robot state contains NaN or Inf")
+    return vector
+
+
+def state_layout(state: SoftRobotState) -> dict:
+    """Describe the slices stored in the flattened state vector."""
+    fields = (
+        ("positions", np.asarray(state.element_positions)),
+        ("velocities", np.asarray(state.element_velocities)),
+        ("directors", np.asarray(state.element_directors)),
+        (
+            "angular_velocities",
+            np.asarray(state.element_angular_velocities),
+        ),
+    )
+    result = {}
+    start = 0
+    for name, values in fields:
+        stop = start + values.size
+        result[name] = {
+            "slice": [start, stop],
+            "shape": list(values.shape),
+        }
+        start = stop
+    return result
+
+
+def check_ground_clearance(
+    state: SoftRobotState,
+    min_tip_height: float,
+) -> None:
+    """Reject trajectories that leave the intended above-ground workspace."""
+    positions = np.asarray(state.element_positions, dtype=np.float64)
+    if np.min(positions[1:, 2]) < 0.0:
+        raise RuntimeError("soft-robot centerline moved below the ground")
+    if positions[-1, 2] < min_tip_height:
+        raise RuntimeError(
+            f"tip height {positions[-1, 2]:.6f} m is below the "
+            f"{min_tip_height:.6f} m safety threshold"
+        )
+
+
+def minimum_jerk(alpha: np.ndarray) -> np.ndarray:
+    """Quintic interpolation with zero endpoint velocity and acceleration."""
+    return 10 * alpha**3 - 15 * alpha**4 + 6 * alpha**5
+
+
+def spatial_basis(num_control_points: int = 6) -> np.ndarray:
+    """Return an orthonormal discrete-sine basis over internal points."""
+    point = np.arange(1, num_control_points + 1)[:, None]
+    mode = np.arange(1, num_control_points + 1)[None, :]
+    return np.sqrt(2.0 / (num_control_points + 1)) * np.sin(
+        np.pi * point * mode / (num_control_points + 1)
+    )
+
+
+def smooth_random_coefficients(
+    rng: np.random.Generator,
+    num_steps: int,
+    control_dt: float,
+) -> np.ndarray:
+    """Generate smooth random waypoints in six spatial modes."""
+    coefficients = np.zeros((num_steps, 6, 3), dtype=np.float64)
+    targets = [np.zeros((6, 3), dtype=np.float64)]
+    knots = [0]
+
+    while knots[-1] < num_steps - 1:
+        duration = rng.uniform(0.75, 2.5)
+        next_knot = min(
+            num_steps - 1,
+            knots[-1] + max(2, round(duration / control_dt)),
+        )
+        knots.append(next_knot)
+        if next_knot == num_steps - 1:
+            targets.append(np.zeros((6, 3), dtype=np.float64))
+        else:
+            target = rng.uniform(-1.0, 1.0, size=(6, 3))
+            target *= MODE_WEIGHTS[:, None]
+            target *= AXIS_WEIGHTS[None, :]
+            targets.append(target)
+
+    for segment in range(len(knots) - 1):
+        start = knots[segment]
+        stop = knots[segment + 1]
+        alpha = np.linspace(0.0, 1.0, stop - start + 1)
+        blend = minimum_jerk(alpha)[:, None, None]
+        coefficients[start:stop + 1] = (
+            (1.0 - blend) * targets[segment]
+            + blend * targets[segment + 1]
+        )
+    return coefficients
+
+
+def multisine_coefficients(
+    rng: np.random.Generator,
+    num_steps: int,
+    control_dt: float,
+) -> np.ndarray:
+    """Generate low-bandwidth persistent excitation in every input mode."""
+    time = np.arange(num_steps, dtype=np.float64) * control_dt
+    duration = max(control_dt, num_steps * control_dt)
+    envelope = np.sin(np.pi * time / duration)**2
+    coefficients = np.zeros((num_steps, 6, 3), dtype=np.float64)
+
+    for mode in range(6):
+        frequency_high = 0.8 if mode < 3 else 1.5
+        for axis in range(3):
+            frequencies = rng.uniform(0.1, frequency_high, size=2)
+            phases = rng.uniform(0.0, 2.0 * np.pi, size=2)
+            weights = rng.uniform(0.5, 1.0, size=2)
+            wave = sum(
+                weight * np.sin(2.0 * np.pi * frequency * time + phase)
+                for frequency, phase, weight in zip(
+                    frequencies, phases, weights
+                )
+            )
+            wave /= np.sum(weights)
+            coefficients[:, mode, axis] = (
+                envelope
+                * MODE_WEIGHTS[mode]
+                * AXIS_WEIGHTS[axis]
+                * wave
+            )
+    return coefficients
+
+
+def generate_actions(
+    rng: np.random.Generator,
+    num_steps: int,
+    control_dt: float,
+    peak_amplitude: float,
+) -> np.ndarray:
+    """Generate smooth, spatially coherent and full-rank 18-D actions."""
+    waypoint = smooth_random_coefficients(rng, num_steps, control_dt)
+    multisine = multisine_coefficients(rng, num_steps, control_dt)
+    coefficients = 0.8 * waypoint + 0.2 * multisine
+    actions = np.einsum(
+        "im,tma->tia", spatial_basis(), coefficients
+    )
+
+    raw_peak = np.max(np.abs(actions))
+    if raw_peak <= 0:
+        raise ValueError("generated action trajectory is identically zero")
+    actions *= peak_amplitude / raw_peak
+    actions = np.clip(actions, -peak_amplitude, peak_amplitude)
+    actions[0] = 0.0
+    actions[-1] = 0.0
+    return actions.astype(np.float32)
+
+
+def create_environment(config_path: Path):
+    """Create a non-rendering environment from the collection config."""
+    configs = load_yaml(config_path)
+    configs["renderer"] = None
+    env = VisionLanguageManipulationEnvironment.from_dict(configs)
+    return env, configs
+
+
+def write_metadata(path: Path, metadata: dict) -> None:
+    with path.open("w", encoding="utf-8") as file:
+        json.dump(metadata, file, indent=2, ensure_ascii=False)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Collect 50 Hz free-motion Koopman transitions."
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=Path("configs/demo.yaml"),
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path("work_dirs/koopman_free_motion"),
+    )
+    parser.add_argument("--episodes", type=int, default=50)
+    parser.add_argument("--episode-seconds", type=float, default=20.0)
+    parser.add_argument("--settle-seconds", type=float, default=1.0)
+    parser.add_argument("--control-hz", type=float, default=50.0)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--muscle-torque-scale", type=float, default=75.0)
+    parser.add_argument("--min-tip-height", type=float, default=0.15)
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    if args.episodes <= 0:
+        raise ValueError("episodes must be positive")
+    if (
+        args.episode_seconds <= 0
+        or args.settle_seconds < 0
+        or args.control_hz <= 0
+    ):
+        raise ValueError(
+            "episode-seconds/control-hz must be positive and "
+            "settle-seconds must be non-negative"
+        )
+
+    existing_episodes = list(args.output_dir.glob("episode_*.npz"))
+    if existing_episodes:
+        raise FileExistsError(
+            f"{args.output_dir} already contains collected episodes; "
+            "choose a new output directory"
+        )
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+
+    rng = np.random.default_rng(args.seed)
+    num_steps = round(args.episode_seconds * args.control_hz)
+    if num_steps < 2:
+        raise ValueError("each episode must contain at least two transitions")
+    control_dt = 1.0 / args.control_hz
+    metadata = None
+    episode_amplitudes = []
+
+    for episode_id in range(args.episodes):
+        env, configs = create_environment(args.config)
+        physics_dt = float(configs["backend"]["dt"])
+        actual_control_dt = physics_dt * env.update_interval
+        if not np.isclose(actual_control_dt, control_dt, rtol=0, atol=1e-12):
+            expected_interval = round(control_dt / physics_dt)
+            raise ValueError(
+                f"config gives control period {actual_control_dt:.8f} s, "
+                f"but {args.control_hz:g} Hz requires {control_dt:.8f} s; "
+                f"set environment.update_interval to {expected_interval}"
+            )
+
+        env.place()
+        _, initial_soft_state = env.get_state(has_image=False)
+        check_ground_clearance(initial_soft_state, args.min_tip_height)
+        layout = state_layout(initial_soft_state)
+
+        muscle = SplineMuscle(
+            robot_length=float(configs["softrobot"]["length"]),
+            robot_num_elements=int(configs["softrobot"]["num_elements"]),
+            number_of_control_points=6,
+            muscle_torque_scale=args.muscle_torque_scale,
+        )
+        muscle.set_activation(np.zeros((6, 3), dtype=np.float64))
+
+        def current_torque(element_lengths) -> np.ndarray:
+            return muscle.evaluate(element_lengths)
+
+        settle_steps = round(args.settle_seconds * args.control_hz)
+        for _ in range(settle_steps):
+            env.step_with_torque_callback(current_torque)
+
+        _, initial_soft_state = env.get_state(has_image=False)
+        check_ground_clearance(initial_soft_state, args.min_tip_height)
+        initial_state = flatten_state(initial_soft_state)
+
+        if metadata is None:
+            metadata = {
+                "schema_version": 1,
+                "transition_fields": [
+                    "state", "action", "next_state"
+                ],
+                "state_dim": int(initial_state.size),
+                "state_layout": layout,
+                "action_shape": [6, 3],
+                "action_dim": 18,
+                "physics_dt": physics_dt,
+                "physics_hz": 1.0 / physics_dt,
+                "control_dt": control_dt,
+                "control_hz": args.control_hz,
+                "physics_substeps_per_control": env.update_interval,
+                "episode_seconds": args.episode_seconds,
+                "settle_seconds": args.settle_seconds,
+                "steps_per_episode": num_steps,
+                "requested_episodes": args.episodes,
+                "completed_episodes": 0,
+                "seed": args.seed,
+                "min_tip_height": args.min_tip_height,
+                "amplitude_levels": AMPLITUDE_LEVELS.tolist(),
+                "episode_peak_amplitudes": episode_amplitudes,
+                "action_description": (
+                    "minimum-jerk random waypoints plus multisine signals "
+                    "in a six-mode discrete-sine spatial basis"
+                ),
+            }
+            write_metadata(args.output_dir / "metadata.json", metadata)
+        elif initial_state.size != metadata["state_dim"]:
+            raise ValueError("state dimension changed between episodes")
+
+        peak_amplitude = float(
+            rng.choice(AMPLITUDE_LEVELS, p=AMPLITUDE_PROBABILITIES)
+        )
+        episode_amplitudes.append(peak_amplitude)
+        actions = generate_actions(
+            rng, num_steps, control_dt, peak_amplitude
+        )
+        states = np.empty(
+            (num_steps, initial_state.size), dtype=np.float32
+        )
+        next_states = np.empty_like(states)
+        current_state = initial_state
+
+        for step_index, flat_action in enumerate(actions):
+            action = flat_action.reshape(6, 3)
+            muscle.set_activation(action)
+            states[step_index] = current_state
+            env.step_with_torque_callback(current_torque)
+            _, soft_state = env.get_state(has_image=False)
+            check_ground_clearance(soft_state, args.min_tip_height)
+            current_state = flatten_state(soft_state)
+            next_states[step_index] = current_state
+
+        if not np.isfinite(states).all() or not np.isfinite(next_states).all():
+            raise ValueError(f"episode {episode_id} contains NaN or Inf")
+
+        episode_path = args.output_dir / f"episode_{episode_id:04d}.npz"
+        np.savez_compressed(
+            episode_path,
+            state=states,
+            action=actions.reshape(num_steps, 18),
+            next_state=next_states,
+        )
+
+        metadata["completed_episodes"] = episode_id + 1
+        write_metadata(args.output_dir / "metadata.json", metadata)
+        print(
+            f"[{episode_id + 1}/{args.episodes}] {episode_path} | "
+            f"transitions={num_steps} | peak={peak_amplitude:.2f}"
+        )
+
+        del muscle, env
+        gc.collect()
+
+    print(
+        f"Done: {args.episodes * num_steps} transitions saved to "
+        f"{args.output_dir}"
+    )
+
+
+if __name__ == "__main__":
+    main()

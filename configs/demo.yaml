@@ -6,8 +6,8 @@ backend:
   fix_robot_end: true
   type: ManiSoftSimBackend
 environment:
-  max_step: 20000
-  update_interval: 7
+  max_step: 110000
+  update_interval: 100
 renderer:
   cameras:
   - name: third
@@ -69,38 +69,4 @@ softrobot:
   - 0
   youngs_modulus: 10000000.0
   gripper: ARX_X5
-objects:
-- asset: table
-  position:
-  - 0
-  - 0.5
-  - 0.195
-  rotation:
-  - 0
-  - 0
-  - 0
-  size:
-  - 1.2
-  - 0.6
-  - 0.39
-  density: 500
-  k: 0
-  nu: 0
-  collision_tolerance: 0.002
-- asset: bottle17
-  position:
-  - -0.2978224286059305
-  - 0.33947502122550494
-  - 0.4136566266680935
-  rotation:
-  - 0
-  - 0
-  - 0
-  size:
-  - -0.08448000000000001
-  - -0.08448000000000001
-  - -0.08448000000000001
-  density: 10
-  k: 10000
-  nu: 30
-  collision_tolerance: 0.002
+objects: []
