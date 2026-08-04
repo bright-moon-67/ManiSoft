@@ -115,6 +115,11 @@ class BaseEnvironment:
         self.max_step = max_step
         self.update_interval = update_interval
 
+    @property
+    def backend(self) -> BaseBackend:
+        """Return the physics backend used by this environment."""
+        return self._backend
+
     @classmethod
     def from_dict(cls, configs: dict) -> Self:
         if (name := configs["softrobot"].get("asset")) is not None:

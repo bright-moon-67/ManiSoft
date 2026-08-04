@@ -534,6 +534,21 @@ class ManiSoftSimBackend(BaseBackend):
             enable_damping,
         )
 
+    @property
+    def mujoco_model(self) -> mujoco.MjModel:
+        """Return the MuJoCo model used for rigid-body simulation."""
+        return self._mujoco_simulator.model
+
+    @property
+    def mujoco_data(self) -> mujoco.MjData:
+        """Return the live MuJoCo state used for rigid-body simulation."""
+        return self._mujoco_simulator.data
+
+    @property
+    def softrobot_radius(self) -> float:
+        """Return the mean PyElastica rod radius for visualization."""
+        return float(np.mean(self._softrobot.radius))
+
     def _build_elastica_simulator(
         self,
         softrobot_config: SoftRobotArgument,
