@@ -104,19 +104,17 @@ def state_layout() -> dict:
     }
 
 
-def check_ground_clearance(
+def has_ground_clearance(
     state: SoftRobotState,
     min_tip_height: float,
-) -> None:
-    """Reject trajectories that leave the intended above-ground workspace."""
+) -> bool:
+    """Return whether the robot remains in the above-ground workspace."""
     positions = np.asarray(state.element_positions, dtype=np.float64)
     if np.min(positions[1:, 2]) < 0.0:
-        raise RuntimeError("soft-robot centerline moved below the ground")
+        return False
     if positions[-1, 2] < min_tip_height:
-        raise RuntimeError(
-            f"tip height {positions[-1, 2]:.6f} m is below the "
-            f"{min_tip_height:.6f} m safety threshold"
-        )
+        return False
+    return True
 
 
 def minimum_jerk(alpha: np.ndarray) -> np.ndarray:
@@ -321,6 +319,7 @@ def main() -> None:
     viewer_interval = max(1, round(args.control_hz / args.viewer_fps))
     metadata = None
     episode_amplitudes = []
+    saved_episode_count = 0
 
     for episode_id in range(args.episodes):
         env, configs = create_environment(args.config)
@@ -336,7 +335,12 @@ def main() -> None:
 
         env.place()
         _, initial_soft_state = env.get_state(has_image=False)
-        check_ground_clearance(initial_soft_state, args.min_tip_height)
+        if not has_ground_clearance(
+            initial_soft_state, args.min_tip_height
+        ):
+            del env
+            gc.collect()
+            continue
         layout = state_layout()
 
         viewer = None
@@ -370,12 +374,17 @@ def main() -> None:
             return muscle.evaluate(element_lengths)
 
         settle_steps = round(args.settle_seconds * args.control_hz)
+        episode_valid = True
         for settle_index in range(settle_steps):
             frame_start = time.perf_counter()
             env.step_with_torque_callback(current_torque)
             if viewer is not None:
                 _, live_state = env.get_state(has_image=False)
-                check_ground_clearance(live_state, args.min_tip_height)
+                if not has_ground_clearance(
+                    live_state, args.min_tip_height
+                ):
+                    episode_valid = False
+                    break
                 update_live_viewer(
                     viewer,
                     live_state,
@@ -385,7 +394,15 @@ def main() -> None:
                 )
 
         _, initial_soft_state = env.get_state(has_image=False)
-        check_ground_clearance(initial_soft_state, args.min_tip_height)
+        episode_valid = episode_valid and has_ground_clearance(
+            initial_soft_state, args.min_tip_height
+        )
+        if not episode_valid:
+            if viewer is not None:
+                viewer.close()
+            del muscle, env
+            gc.collect()
+            continue
         initial_state = compact_state(initial_soft_state)
 
         if metadata is None:
@@ -431,7 +448,6 @@ def main() -> None:
         peak_amplitude = float(
             rng.choice(AMPLITUDE_LEVELS, p=AMPLITUDE_PROBABILITIES)
         )
-        episode_amplitudes.append(peak_amplitude)
         actions = generate_actions(
             rng, num_steps, control_dt, peak_amplitude
         )
@@ -448,7 +464,11 @@ def main() -> None:
             states[step_index] = current_state
             env.step_with_torque_callback(current_torque)
             _, soft_state = env.get_state(has_image=False)
-            check_ground_clearance(soft_state, args.min_tip_height)
+            if not has_ground_clearance(
+                soft_state, args.min_tip_height
+            ):
+                episode_valid = False
+                break
             current_state = compact_state(
                 soft_state,
                 previous_quaternion=current_state[-4:],
@@ -463,10 +483,19 @@ def main() -> None:
                     step_index % viewer_interval == 0,
                 )
 
+        if not episode_valid:
+            if viewer is not None:
+                viewer.close()
+            del muscle, env
+            gc.collect()
+            continue
+
         if not np.isfinite(states).all() or not np.isfinite(next_states).all():
             raise ValueError(f"episode {episode_id} contains NaN or Inf")
 
-        episode_path = args.output_dir / f"episode_{episode_id:04d}.npz"
+        episode_path = (
+            args.output_dir / f"episode_{saved_episode_count:04d}.npz"
+        )
         np.savez_compressed(
             episode_path,
             state=states,
@@ -474,7 +503,9 @@ def main() -> None:
             next_state=next_states,
         )
 
-        metadata["completed_episodes"] = episode_id + 1
+        episode_amplitudes.append(peak_amplitude)
+        saved_episode_count += 1
+        metadata["completed_episodes"] = saved_episode_count
         write_metadata(args.output_dir / "metadata.json", metadata)
         print(
             f"[{episode_id + 1}/{args.episodes}] {episode_path} | "
@@ -487,8 +518,8 @@ def main() -> None:
         gc.collect()
 
     print(
-        f"Done: {args.episodes * num_steps} transitions saved to "
-        f"{args.output_dir}"
+        f"Done: {saved_episode_count * num_steps} transitions in "
+        f"{saved_episode_count} episodes saved to {args.output_dir}"
     )
 
 
