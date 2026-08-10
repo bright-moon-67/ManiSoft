@@ -28,6 +28,10 @@ from elastica.surface.surface_base import SurfaceBase
 from elastica.timestepper import extend_stepper_interface
 
 from ..arguments import ObjectArgument, SoftRobotArgument, Vector3D
+
+# Environment variant selector (was never defined upstream).
+# 0: gravity along -z (vertical rod, demo scene), 1: gravity along -y.
+ENVIRONMENT_VARIANCE = 0
 from ..asset import Asset
 from ..registry import BACKENDS
 from ..utils import softrobot_object_bbox_distances
@@ -923,7 +927,8 @@ class ElasticaBackend(
         element_positions = self._softrobot.position_collection
         element_positions = element_positions.transpose(1, 0)
         bboxes = np.array(self.object_bboxes, dtype=np.float64)
-        if len(bboxes) == 0:
+        if bboxes.shape[0] == 0:
+            # No objects: keep the (num_nodes, 0) empty distance array.
             return
         distances = softrobot_object_bbox_distances(element_positions, bboxes)
         distances -= self._softrobot.radius[0]
@@ -1009,6 +1014,11 @@ class ElasticaBackend(
         return self._softrobot.lengths
 
     @property
+    def softrobot_radius(self) -> float:
+        """Return the mean PyElastica rod radius for visualization."""
+        return float(np.mean(self._softrobot.radius))
+
+    @property
     def softrobot_state(self) -> SoftRobotState:
         """
         Get the state of the soft robot.
@@ -1030,12 +1040,16 @@ class ElasticaBackend(
         element_velocities = list(
             map(tuple, self._softrobot.velocity_collection.transpose(1, 0))
         )
+        element_angular_velocities = list(
+            map(tuple, self._softrobot.omega_collection.transpose(1, 0))
+        )
 
         return SoftRobotState(
             num_elements=self._softrobot.n_elems,
             element_positions=element_positions,
             element_directors=element_directors,
             element_velocities=element_velocities,
+            element_angular_velocities=element_angular_velocities,
             element_lengths=self._softrobot.lengths.tolist(),
         )
 

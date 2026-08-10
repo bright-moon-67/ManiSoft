@@ -65,7 +65,7 @@ class TargetPoseTrainEnv(RLTrainEvalEnvironment):
         self,
         *args,
         boundary: list[float],
-        muscle_scale: float = 75.0,
+        muscle_scale: float = 30.0,
         target_pose=None,
         global_weight: float = 1.0,
         relative_weight: float = 1.0,

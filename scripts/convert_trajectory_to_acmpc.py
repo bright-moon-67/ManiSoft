@@ -4,7 +4,11 @@ from pathlib import Path
 
 import numpy as np
 
-from manisoft.utils import Rotation
+from manisoft.utils import (
+    KOOPMAN_SECTION_ELEMENT_INDICES,
+    KOOPMAN_SECTION_NODE_INDICES,
+    Rotation,
+)
 
 
 def main():
@@ -29,6 +33,9 @@ def main():
     directions = np.asarray(
         data["softrobot_directions"], dtype=np.float32
     )
+    angular_velocities = np.asarray(
+        data["softrobot_angular_velocities"], dtype=np.float32
+    )
     actions = np.asarray(
         data["softrobot_actions"], dtype=np.float32
     ).reshape(-1, 18)
@@ -37,6 +44,7 @@ def main():
         len(positions),
         len(velocities),
         len(directions),
+        len(angular_velocities),
         len(actions),
     )
 
@@ -46,44 +54,31 @@ def main():
     positions = positions[:T]
     velocities = velocities[:T]
     directions = directions[:T]
+    angular_velocities = angular_velocities[:T]
     actions = actions[:T]
 
-    # 采样11个杆节点：11×3=33维
-    sampled_positions = positions[:, ::2, :]
-    compact_positions = sampled_positions.transpose(
-        0, 2, 1
-    ).reshape(T, -1)
+    sections = []
+    for node_index, element_index in zip(
+        KOOPMAN_SECTION_NODE_INDICES,
+        KOOPMAN_SECTION_ELEMENT_INDICES,
+    ):
+        rotation_6d = np.stack([
+            Rotation.from_directions(frame[element_index])
+            .to_matrix()[:, :2].T.reshape(-1)
+            for frame in directions
+        ])
+        sections.append(np.concatenate(
+            (
+                positions[:, node_index],
+                rotation_6d,
+                velocities[:, node_index],
+                angular_velocities[:, element_index],
+            ),
+            axis=1,
+        ))
+    observation = np.concatenate(sections, axis=1).astype(np.float32)
 
-    # 末端速度：模长1维、方向3维
-    tip_velocity = velocities[:, -1, :]
-    tip_speed = np.linalg.norm(
-        tip_velocity, axis=1, keepdims=True
-    )
-    tip_velocity_direction = np.divide(
-        tip_velocity,
-        tip_speed,
-        out=np.zeros_like(tip_velocity),
-        where=tip_speed > 1e-8,
-    )
-
-    # 末端姿态：四元数4维
-    tip_quaternion = np.stack([
-        Rotation.from_directions(matrix[-1]).to_wxyz()
-        for matrix in directions
-    ]).astype(np.float32)
-
-    # 物理观测：33+1+3+4=41维
-    observation = np.concatenate(
-        [
-            compact_positions,
-            tip_speed,
-            tip_velocity_direction,
-            tip_quaternion,
-        ],
-        axis=1,
-    ).astype(np.float32)
-
-    if observation.shape != (T, 41):
+    if observation.shape != (T, 45):
         raise ValueError(
             f"观测形状错误：{observation.shape}"
         )
@@ -96,7 +91,7 @@ def main():
 
     delta_action = current_action - previous_action
 
-    # 增广状态：41维观测+18维上一动作=59维
+    # 增广状态：45维观测+18维上一动作=63维
     state = np.concatenate(
         [observation[:-1], previous_action],
         axis=1,

@@ -5,7 +5,11 @@ from pathlib import Path
 
 import numpy as np
 
-from manisoft.utils import Rotation
+from manisoft.utils import (
+    KOOPMAN_SECTION_ELEMENT_INDICES,
+    KOOPMAN_SECTION_NODE_INDICES,
+    Rotation,
+)
 
 
 ARRAY_FIELDS = (
@@ -32,6 +36,9 @@ def build_observation(data):
     directions = np.asarray(
         data["softrobot_directions"], dtype=np.float32
     )
+    angular_velocities = np.asarray(
+        data["softrobot_angular_velocities"], dtype=np.float32
+    )
     actions = np.asarray(
         data["softrobot_actions"], dtype=np.float32
     ).reshape(-1, 18)
@@ -40,6 +47,7 @@ def build_observation(data):
         len(positions),
         len(velocities),
         len(directions),
+        len(angular_velocities),
         len(actions),
     )
 
@@ -49,49 +57,31 @@ def build_observation(data):
     positions = positions[:length]
     velocities = velocities[:length]
     directions = directions[:length]
+    angular_velocities = angular_velocities[:length]
     actions = actions[:length]
 
-    # 11个采样节点，共33维；排列与ManiSoft SAC观测一致
-    sampled = positions[:, ::2, :]
-    compact_positions = sampled.transpose(
-        0, 2, 1
-    ).reshape(length, -1)
+    sections = []
+    for node_index, element_index in zip(
+        KOOPMAN_SECTION_NODE_INDICES,
+        KOOPMAN_SECTION_ELEMENT_INDICES,
+    ):
+        rotation_6d = np.stack([
+            Rotation.from_directions(frame[element_index])
+            .to_matrix()[:, :2].T.reshape(-1)
+            for frame in directions
+        ])
+        sections.append(np.concatenate(
+            (
+                positions[:, node_index],
+                rotation_6d,
+                velocities[:, node_index],
+                angular_velocities[:, element_index],
+            ),
+            axis=1,
+        ))
+    observation = np.concatenate(sections, axis=1).astype(np.float32)
 
-    tip_velocity = velocities[:, -1, :]
-    tip_speed = np.linalg.norm(
-        tip_velocity, axis=1, keepdims=True
-    )
-    tip_velocity_direction = np.divide(
-        tip_velocity,
-        tip_speed,
-        out=np.zeros_like(tip_velocity),
-        where=tip_speed > 1e-8,
-    )
-
-    tip_quaternion = np.stack([
-        Rotation.from_directions(matrix[-1]).to_wxyz()
-        for matrix in directions
-    ]).astype(np.float32)
-
-    # 消除q和-q造成的四元数符号跳变
-    for index in range(1, len(tip_quaternion)):
-        if np.dot(
-            tip_quaternion[index - 1],
-            tip_quaternion[index],
-        ) < 0:
-            tip_quaternion[index] *= -1
-
-    observation = np.concatenate(
-        (
-            compact_positions,
-            tip_speed,
-            tip_velocity_direction,
-            tip_quaternion,
-        ),
-        axis=1,
-    ).astype(np.float32)
-
-    if observation.shape != (length, 41):
+    if observation.shape != (length, 45):
         raise ValueError(
             f"观测形状错误：{observation.shape}"
         )
@@ -345,9 +335,9 @@ def main():
     metadata = {
         "dataset_schema_version": 2,
         "source_episode_count": len(episodes),
-        "observation_dim": 41,
+        "observation_dim": 45,
         "action_dim": 18,
-        "augmented_state_dim": 59,
+        "augmented_state_dim": 63,
         "k_step": args.k_step,
         "seed": args.seed,
         "reward": (
@@ -357,6 +347,7 @@ def main():
             "state": "[observation_t, previous_action]",
             "action": "current_action - previous_action",
             "next_state": "[observation_t+1, current_action]",
+            "koopman_dynamics": "z_{t+1}=A z_t+B delta_u_t",
         },
         "normalizer": {
             "mean": normalizer_mean.tolist(),

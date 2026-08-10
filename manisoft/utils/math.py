@@ -7,6 +7,17 @@ from scipy.spatial.transform import Rotation as SciRotation
 from ..arguments import Vector3D
 
 
+# Three material sections used by the Koopman model.  They correspond to the
+# 4th, 8th and 11th points of the legacy 11-point observation
+# (nodes 0, 2, ..., 20).  Internal node poses use the section starting at that
+# node; the terminal node uses the final section.
+KOOPMAN_SECTION_NODE_INDICES = (6, 14, 20)
+KOOPMAN_SECTION_ELEMENT_INDICES = (6, 14, 19)
+KOOPMAN_SECTION_DIM = 15
+KOOPMAN_PHYSICAL_STATE_DIM = 45
+KOOPMAN_TIP_POSITION_SLICE = slice(30, 33)
+
+
 class Rotation:
 
     def __init__(self, rotation: SciRotation) -> None:
@@ -66,6 +77,76 @@ class Rotation:
         return tuple(euler)
 
 
+def koopman_section_state(state) -> npt.NDArray[np.float32]:
+    """Return the 45-D, three-section physical state used by Koopman-MPC.
+
+    Each selected section contributes, in this order,
+    ``[position(3), rotation_6d(6), linear_velocity(3),
+    angular_velocity(3)]``.  ``rotation_6d`` stores the first two columns of
+    the section rotation matrix (first column followed by the second), which
+    is continuous and has no quaternion sign or Euler-angle wrap ambiguity.
+    """
+
+    positions = np.asarray(state.element_positions, dtype=np.float64)
+    velocities = np.asarray(state.element_velocities, dtype=np.float64)
+    directors = np.asarray(state.element_directors, dtype=np.float64)
+    angular_velocities = np.asarray(
+        state.element_angular_velocities,
+        dtype=np.float64,
+    )
+
+    if positions.shape != (21, 3):
+        raise ValueError(
+            "three-section Koopman state requires 20 elements/21 nodes; "
+            f"got positions with shape {positions.shape}"
+        )
+    if velocities.shape != positions.shape:
+        raise ValueError(
+            "soft-robot velocities must match positions; "
+            f"got {velocities.shape} and {positions.shape}"
+        )
+    if directors.shape != (20, 3, 3):
+        raise ValueError(
+            "three-section Koopman state requires directors with shape "
+            f"(20, 3, 3); got {directors.shape}"
+        )
+    if angular_velocities.shape != (20, 3):
+        raise ValueError(
+            "three-section Koopman state requires angular velocities with "
+            f"shape (20, 3); got {angular_velocities.shape}"
+        )
+
+    sections = []
+    for node_index, element_index in zip(
+        KOOPMAN_SECTION_NODE_INDICES,
+        KOOPMAN_SECTION_ELEMENT_INDICES,
+    ):
+        rotation = Rotation.from_directions(
+            directors[element_index]
+        ).to_matrix()
+        rotation_6d = rotation[:, :2].T.reshape(-1)
+        sections.append(
+            np.concatenate(
+                (
+                    positions[node_index],
+                    rotation_6d,
+                    velocities[node_index],
+                    angular_velocities[element_index],
+                )
+            )
+        )
+
+    observation = np.concatenate(sections).astype(np.float32, copy=False)
+    if observation.shape != (KOOPMAN_PHYSICAL_STATE_DIM,):
+        raise RuntimeError(
+            "three-section Koopman state must have shape "
+            f"({KOOPMAN_PHYSICAL_STATE_DIM},), got {observation.shape}"
+        )
+    if not np.isfinite(observation).all():
+        raise ValueError("three-section Koopman state contains NaN or Inf")
+    return observation
+
+
 def get_l2_dist(
     pos1: Iterable | npt.NDArray,
     pos2: Iterable | npt.NDArray,
@@ -86,6 +167,11 @@ def softrobot_object_bbox_distances(
     bboxes : npt.NDArray[np.float_]
         The bounding boxes of the objects, with shape (n_objects, 3, 2)
     """
+    if bboxes.shape[0] == 0:
+        # No objects: return an empty (num_elements, 0) distance array.
+        return np.zeros(
+            (element_positions.shape[0], 0), dtype=np.float64
+        )
     element_positions = element_positions[:, np.newaxis, :].repeat(
         bboxes.shape[0], axis=1
     )

@@ -206,7 +206,7 @@ class VLMEnvironmentForExecutorControl(VisionLanguageManipulationEnvironment):
             robot_length=1.0,
             robot_num_elements=20,
             number_of_control_points=6,
-            muscle_torque_scale=75,
+            muscle_torque_scale=30,
         )
         self.historys = {
             "states": [],

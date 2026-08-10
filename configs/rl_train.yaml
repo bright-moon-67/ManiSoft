@@ -11,7 +11,7 @@ environment:
   update_interval: 7
   boundary: [[-0.3, 0, 0.0, 0.5, 0.4, 0.6, 180, 270, 0, 0, -5, 90], [0, 0.3, 0.0,
       0.5, 0.4, 0.6, 180, 270, 0, 0, -90, 5]]
-  muscle_scale: 75
+  muscle_scale: 30
   global_weight: 1.0
   relative_weight: 0.2
   reward_change_threshold: 0.0

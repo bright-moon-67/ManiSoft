@@ -56,7 +56,7 @@ def main() -> None:
         robot_length=1.0,
         robot_num_elements=20,
         number_of_control_points=6,
-        muscle_torque_scale=75,
+            muscle_torque_scale=30,
     )
     viewer_period = 1.0 / args.fps
     step_idx = 0

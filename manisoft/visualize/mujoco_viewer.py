@@ -13,6 +13,33 @@ _IDENTITY = np.eye(3, dtype=np.float64).reshape(-1)
 _ZERO_VECTOR = np.zeros(3, dtype=np.float64)
 
 
+def create_display_model(
+    floor_size: float = 2.0,
+) -> tuple[mujoco.MjModel, mujoco.MjData]:
+    """Create a minimal read-only MuJoCo model for pure-Elastica display.
+
+    The coupled ManiSoft backend owns a real MuJoCo model (gripper + objects),
+    but the decoupled ``ElasticaBackend`` deliberately creates none.  This
+    helper builds a tiny scene containing only a ground plane so that
+    ``SoftRobotMujocoViewer`` can open a window for the pure soft rod; the rod
+    capsules are drawn into the viewer scene via ``update_softrobot_geoms``
+    and never touch the physics here.
+    """
+    xml = (
+        f'<mujoco model="elastica_display">\n'
+        f'  <option timestep="0.0002"/>\n'
+        f'  <worldbody>\n'
+        f'    <geom name="floor" type="plane" '
+        f'size="{floor_size} {floor_size} 0.1" '
+        f'rgba="0.9 0.9 0.9 1" condim="3"/>\n'
+        f'  </worldbody>\n'
+        f'</mujoco>\n'
+    )
+    model = mujoco.MjModel.from_xml_string(xml)
+    data = mujoco.MjData(model)
+    return model, data
+
+
 def update_softrobot_geoms(
     scene: mujoco.MjvScene,
     element_positions: Sequence[Sequence[float]] | npt.NDArray[np.float64],
@@ -136,4 +163,8 @@ class SoftRobotMujocoViewer:
         self.close()
 
 
-__all__ = ["SoftRobotMujocoViewer", "update_softrobot_geoms"]
+__all__ = [
+    "SoftRobotMujocoViewer",
+    "create_display_model",
+    "update_softrobot_geoms",
+]

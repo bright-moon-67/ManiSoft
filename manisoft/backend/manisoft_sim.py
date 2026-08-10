@@ -645,7 +645,7 @@ class ManiSoftSimBackend(BaseBackend):
                 'include',
                 file=str(gripper.value / "config.xml"),
             )
-        gravity = "0 0 -98.1" if enable_gravity else "0 0 0"
+        gravity = "0 0 -9.81" if enable_gravity else "0 0 0"
         ET.SubElement(mujoco_xml, 'option', timestep=f"{dt}", gravity=gravity)
 
         default = ET.SubElement(mujoco_xml, 'default')
@@ -757,8 +757,8 @@ class ManiSoftSimBackend(BaseBackend):
 
     def _compute_gripper_force_and_torque(
         self,
-        tensile_stiffness: float = 0.1,
-        rotational_stiffness: float = 10.0,
+        tensile_stiffness: float = 0.02,
+        rotational_stiffness: float = 2.0,
     ) -> npt.NDArray:
         gripper_pose = self._mujoco_simulator.gripper_joint_pose
         gripper_directions = wxyz_to_directions(gripper_pose[3:])
