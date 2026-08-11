@@ -52,6 +52,10 @@ Run [`scripts/demo.py`](scripts/demo.py) to start your first simulation. This sc
 python scripts/demo.py
 ```
 
+The `acmpc-integration` branch also contains a native differentiable Koopman
+LQR control layer. See [the Koopman LQR guide](doc/koopman_lqr.md) for the
+`A/B/C` interface, numerical safeguards, and training usage.
+
 ## 📦 Dataset
 
 ### Download

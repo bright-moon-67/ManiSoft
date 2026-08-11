@@ -53,6 +53,10 @@ rm assets.tar
 python scripts/demo.py
 ```
 
+`acmpc-integration` 分支还提供了原生的可微 Koopman LQR 控制层。关于
+`A/B/C` 接口、数值保护和训练接入方式，请参阅
+[Koopman LQR 指南](doc/koopman_lqr.md)。
+
 ## 📦 Dataset
 
 ### Download
