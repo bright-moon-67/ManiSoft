@@ -30,6 +30,42 @@ AMPLITUDE_PROBABILITIES = np.array([0.15, 0.15, 0.20, 0.20, 0.15, 0.15])
 MODE_WEIGHTS = np.array([1.0, 0.8, 0.6, 0.35, 0.2, 0.12])
 AXIS_WEIGHTS = np.array([1.0, 1.0, 0.65])
 
+# Action-rate coverage matched to successful no-max-delta MPC trajectories.
+# Most episodes remain in the low-rate working region; a minority probe the
+# observed expert tail up to 0.08 and a small 0.10 margin.
+ACTION_RATE_LEVELS = np.array(
+    [0.002, 0.005, 0.010, 0.020, 0.040, 0.060, 0.080, 0.100]
+)
+ACTION_RATE_PROBABILITIES = np.array(
+    [0.15, 0.20, 0.20, 0.20, 0.12, 0.08, 0.04, 0.01]
+)
+ACTION_RATE_CEILINGS = np.array([0.020, 0.060, 0.100])
+ACTION_RATE_CEILING_PROBABILITIES = np.array([0.60, 0.30, 0.10])
+ACTION_RATE_HISTOGRAM_EDGES = np.array(
+    [0.0, 0.002, 0.005, 0.010, 0.020, 0.040, 0.060, 0.080, 0.100001]
+)
+ACTION_MAGNITUDE_HISTOGRAM_EDGES = np.array(
+    [0.0, 0.025, 0.050, 0.100, 0.150, 0.200, 0.250, 0.300001]
+)
+
+# Supplemental coverage for the failure region observed with unconstrained
+# BC-KMPC: the absolute action is already substantial when its next-step
+# component change is large.  The old ``rate_coverage`` profile deliberately
+# applies its fast reversals around zero, so it does not identify this joint
+# action-magnitude/action-rate region.
+TARGETED_ACTION_MAGNITUDE_LEVELS = np.array(
+    [0.10, 0.15, 0.20, 0.25, 0.30]
+)
+TARGETED_ACTION_MAGNITUDE_PROBABILITIES = np.array(
+    [0.10, 0.20, 0.30, 0.25, 0.15]
+)
+TARGETED_ACTION_RATE_LEVELS = np.array(
+    [0.010, 0.020, 0.040, 0.060, 0.080, 0.100]
+)
+TARGETED_ACTION_RATE_PROBABILITIES = np.array(
+    [0.05, 0.10, 0.15, 0.25, 0.30, 0.15]
+)
+
 
 def compact_state(
     state: SoftRobotState,
@@ -274,6 +310,221 @@ def coverage_actions(
     return actions.astype(np.float32)
 
 
+def rate_coverage_actions(
+    rng: np.random.Generator,
+    num_steps: int,
+    control_dt: float,
+) -> np.ndarray:
+    """Generate isolated rate pulses followed by slow recovery and rest.
+
+    A per-episode ceiling prevents every long episode from eventually seeing
+    the most aggressive pulse: 60% stop at 0.02, 30% at 0.06, and only 10%
+    cover the 0.08--0.10 expert-tail margin.  Each macro segment contains one
+    rate event rather than repeated sign reversals, then ramps to zero and
+    rests so mechanical energy cannot accumulate across events.
+    """
+
+    actions = np.zeros((num_steps, 6, 3), dtype=np.float64)
+    current = np.zeros((6, 3), dtype=np.float64)
+    cursor = 0
+    episode_rate_ceiling = float(
+        rng.choice(
+            ACTION_RATE_CEILINGS,
+            p=ACTION_RATE_CEILING_PROBABILITIES,
+        )
+    )
+    eligible = ACTION_RATE_LEVELS <= episode_rate_ceiling + 1e-12
+    episode_rate_probabilities = ACTION_RATE_PROBABILITIES * eligible
+    episode_rate_probabilities /= episode_rate_probabilities.sum()
+
+    def append_linear(target: np.ndarray, component_step: float) -> None:
+        nonlocal cursor, current
+        if cursor >= num_steps - 1:
+            return
+        difference = target - current
+        requested_steps = max(
+            1,
+            int(np.ceil(np.max(np.abs(difference)) / component_step)),
+        )
+        steps = min(requested_steps, num_steps - 1 - cursor)
+        for offset in range(1, steps + 1):
+            actions[cursor + offset] = (
+                current + difference * (offset / requested_steps)
+            )
+        cursor += steps
+        current = actions[cursor].copy()
+
+    def append_hold(steps_low: int, steps_high: int) -> None:
+        nonlocal cursor
+        if cursor >= num_steps - 1:
+            return
+        steps = min(
+            int(rng.integers(steps_low, steps_high + 1)),
+            num_steps - 1 - cursor,
+        )
+        actions[cursor + 1:cursor + steps + 1] = current
+        cursor += steps
+
+    while cursor < num_steps - 1:
+        target_rate = float(
+            rng.choice(
+                ACTION_RATE_LEVELS,
+                p=episode_rate_probabilities,
+            )
+        )
+        anchor = random_spatial_action(rng, target_rate / 2.0)
+
+        # Enter a low-amplitude anchor gradually and let the robot respond
+        # before applying exactly one requested-rate sign reversal.
+        append_linear(
+            anchor,
+            component_step=min(0.002, max(0.0005, target_rate / 4)),
+        )
+        append_hold(
+            max(2, round(0.5 / control_dt)),
+            max(3, round(1.5 / control_dt)),
+        )
+        append_linear(-current, component_step=target_rate)
+
+        # The reversal is a one-control-step pulse.  Slow recovery and a zero
+        # dwell prevent repeated forcing from building unsafe tip velocity.
+        append_linear(
+            np.zeros((6, 3), dtype=np.float64), component_step=0.005
+        )
+        append_hold(
+            max(2, round(0.5 / control_dt)),
+            max(3, round(2.0 / control_dt)),
+        )
+
+    actions[0] = 0.0
+    return np.clip(actions, -0.30, 0.30).astype(np.float32)
+
+
+def targeted_rate_coverage_actions(
+    rng: np.random.Generator,
+    num_steps: int,
+    control_dt: float,
+) -> np.ndarray:
+    """Cover high action magnitudes jointly with controlled action rates.
+
+    Each macro segment slowly reaches a non-zero action anchor, lets the
+    system settle, applies several isolated one-step rate probes around that
+    anchor, and then slowly recovers to zero.  Convex interpolation between
+    valid spatial actions makes every requested probe obey ``|u| <= 0.30``
+    without clipping away its requested ``max |delta u|``.
+
+    This profile is intended as a supplemental dataset for the observed
+    no-max-delta BC-KMPC failure region; it is not a replacement for the broad
+    low-rate state coverage in ``coverage`` data.
+    """
+
+    actions = np.zeros((num_steps, 6, 3), dtype=np.float64)
+    current = np.zeros((6, 3), dtype=np.float64)
+    cursor = 0
+
+    def append_linear(target: np.ndarray, component_step: float) -> None:
+        nonlocal cursor, current
+        if cursor >= num_steps - 1:
+            return
+        difference = target - current
+        requested_steps = max(
+            1,
+            int(np.ceil(np.max(np.abs(difference)) / component_step)),
+        )
+        steps = min(requested_steps, num_steps - 1 - cursor)
+        for offset in range(1, steps + 1):
+            actions[cursor + offset] = (
+                current + difference * (offset / requested_steps)
+            )
+        cursor += steps
+        current = actions[cursor].copy()
+
+    def append_hold(duration_low: float, duration_high: float) -> None:
+        nonlocal cursor
+        if cursor >= num_steps - 1:
+            return
+        steps_low = max(1, round(duration_low / control_dt))
+        steps_high = max(steps_low, round(duration_high / control_dt))
+        steps = min(
+            int(rng.integers(steps_low, steps_high + 1)),
+            num_steps - 1 - cursor,
+        )
+        actions[cursor + 1:cursor + steps + 1] = current
+        cursor += steps
+
+    def sample_probe_target(
+        anchor: np.ndarray,
+        anchor_magnitude: float,
+        target_rate: float,
+    ) -> np.ndarray:
+        """Return an in-box target exactly ``target_rate`` from ``anchor``."""
+
+        best_target = None
+        best_magnitude = -np.inf
+        for _ in range(128):
+            candidate = random_spatial_action(rng, anchor_magnitude)
+            direction = candidate - anchor
+            direction_peak = float(np.max(np.abs(direction)))
+            if direction_peak + 1e-12 < target_rate:
+                continue
+            target = anchor + direction * (target_rate / direction_peak)
+            target_magnitude = float(np.max(np.abs(target)))
+            if target_magnitude > best_magnitude:
+                best_target = target
+                best_magnitude = target_magnitude
+            # Keep the probe in the requested high-magnitude neighbourhood,
+            # rather than accidentally interpolating close to zero.
+            if target_magnitude >= 0.80 * anchor_magnitude:
+                return target
+
+        if best_target is None:
+            raise RuntimeError(
+                "could not construct targeted action-rate probe: "
+                f"magnitude={anchor_magnitude}, rate={target_rate}"
+            )
+        return best_target
+
+    while cursor < num_steps - 1:
+        anchor_magnitude = float(
+            rng.choice(
+                TARGETED_ACTION_MAGNITUDE_LEVELS,
+                p=TARGETED_ACTION_MAGNITUDE_PROBABILITIES,
+            )
+        )
+        anchor = random_spatial_action(rng, anchor_magnitude)
+
+        # Enter and leave the high-action neighbourhood at a rate already
+        # represented well by the broad smooth dataset.
+        append_linear(anchor, component_step=0.005)
+        append_hold(0.30, 0.80)
+
+        probe_count = int(rng.integers(2, 5))
+        for _ in range(probe_count):
+            if cursor >= num_steps - 1:
+                break
+            target_rate = float(
+                rng.choice(
+                    TARGETED_ACTION_RATE_LEVELS,
+                    p=TARGETED_ACTION_RATE_PROBABILITIES,
+                )
+            )
+            probe_target = sample_probe_target(
+                anchor,
+                anchor_magnitude,
+                target_rate,
+            )
+            append_linear(probe_target, component_step=target_rate)
+            append_hold(0.08, 0.20)
+            append_linear(anchor, component_step=0.005)
+            append_hold(0.15, 0.40)
+
+        append_linear(np.zeros((6, 3), dtype=np.float64), component_step=0.005)
+        append_hold(0.50, 1.50)
+
+    actions[0] = 0.0
+    return np.clip(actions, -0.30, 0.30).astype(np.float32)
+
+
 def generate_actions(
     rng: np.random.Generator,
     num_steps: int,
@@ -286,6 +537,10 @@ def generate_actions(
     ``excitation`` selects the input bandwidth (all frequencies are 2x the
     original reference so the excitation is doubled overall):
     - "coverage": randomized transfer/dwell/local-excitation macro segments.
+    - "rate_coverage": isolated pulses and recovery segments spanning
+      max |delta u| from 0.002 to 0.10 around the successful MPC range.
+    - "targeted_rate_coverage": isolated 0.01--0.10 rate probes around
+      non-zero 0.10--0.30 action anchors for targeted OOD supplementation.
     - "balanced": waypoints (0.375-1.25 s) + multisine (0.2-3.0 Hz).
     - "fast": waypoints (0.1-0.3 s) + multisine (2-10 Hz).
     - "reference": 2x the physical LuMo pressure collector in
@@ -294,6 +549,10 @@ def generate_actions(
     """
     if excitation == "coverage":
         return coverage_actions(rng, num_steps, control_dt)
+    if excitation == "rate_coverage":
+        return rate_coverage_actions(rng, num_steps, control_dt)
+    if excitation == "targeted_rate_coverage":
+        return targeted_rate_coverage_actions(rng, num_steps, control_dt)
     if excitation == "fast":
         knot_range = (0.1, 0.3)
         freq_low, freq_high = 2.0, (6.0, 10.0)
@@ -415,12 +674,25 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--excitation",
         type=str,
-        choices=["coverage", "balanced", "fast", "reference", "control"],
+        choices=[
+            "coverage",
+            "rate_coverage",
+            "targeted_rate_coverage",
+            "balanced",
+            "fast",
+            "reference",
+            "control",
+        ],
         default="coverage",
         help=(
             "Input profile: 'coverage' (random 6-20 s transfers, 3-8 s "
-            "dwells and 10-30 s local excitation; recommended), 'balanced' "
-            "(slow waypoints + 0.1-1.5 Hz multisine), 'fast' "
+            "dwells and 10-30 s local excitation), 'rate_coverage' (ramps, "
+            "isolated pulses followed by recovery, covering "
+            "max |delta u|=0.002...0.10 for unconstrained BC-KMPC), "
+            "'targeted_rate_coverage' (isolated max |delta u|=0.01...0.10 "
+            "probes around non-zero |u|=0.10...0.30 anchors for targeted "
+            "OOD supplementation), "
+            "'balanced' (slow waypoints + 0.1-1.5 Hz multisine), 'fast' "
             "(fast waypoints + 1-5 Hz multisine), 'reference' "
             "(5-20 s cycles matching the physical pressure collector), or "
             "'control' (very slow waypoints + near-DC multisine matched to "
@@ -435,6 +707,16 @@ def parse_args() -> argparse.Namespace:
             "Abort an episode if the tip ever leaves this many metres from "
             "the settled equilibrium (default 1.0 m -> covers 0-1000 mm "
             "spatial exploration)."
+        ),
+    )
+    parser.add_argument(
+        "--min-valid-prefix-steps",
+        type=int,
+        default=32,
+        help=(
+            "For rate-coverage profiles, retain the safe prefix of an "
+            "episode that later violates a safety check when it has at least "
+            "this many transitions (default 32, enough for H=10 and K=20)."
         ),
     )
     parser.add_argument(
@@ -460,10 +742,12 @@ def main() -> None:
         or args.settle_seconds < 0
         or args.control_hz <= 0
         or args.viewer_fps <= 0
+        or args.min_valid_prefix_steps < 2
     ):
         raise ValueError(
             "episode-seconds/control-hz/viewer-fps must be positive and "
-            "settle-seconds must be non-negative"
+            "settle-seconds must be non-negative; min-valid-prefix-steps "
+            "must be at least two"
         )
 
     existing_episodes = list(args.output_dir.glob("episode_*.npz"))
@@ -483,7 +767,31 @@ def main() -> None:
     viewer_interval = max(1, round(args.control_hz / args.viewer_fps))
     metadata = None
     episode_amplitudes = []
+    episode_peak_action_rates = []
     saved_episode_count = 0
+    full_episode_count = 0
+    truncated_prefix_count = 0
+    discarded_episode_count = 0
+    saved_transition_count = 0
+    action_rate_histogram = np.zeros(
+        ACTION_RATE_HISTOGRAM_EDGES.size - 1, dtype=np.int64
+    )
+    action_magnitude_histogram = np.zeros(
+        ACTION_MAGNITUDE_HISTOGRAM_EDGES.size - 1, dtype=np.int64
+    )
+    joint_action_magnitude_rate_histogram = np.zeros(
+        (
+            ACTION_MAGNITUDE_HISTOGRAM_EDGES.size - 1,
+            ACTION_RATE_HISTOGRAM_EDGES.size - 1,
+        ),
+        dtype=np.int64,
+    )
+    maximum_action_rate = 0.0
+    termination_reason_counts = {
+        "ground_clearance": 0,
+        "tip_speed": 0,
+        "tip_displacement": 0,
+    }
 
     for episode_id in range(args.episodes):
         env, configs = create_environment(args.config)
@@ -595,7 +903,7 @@ def main() -> None:
 
         if metadata is None:
             metadata = {
-                "schema_version": 3,
+                "schema_version": 4,
                 "scenario_path": str(args.config.resolve()),
                 "scenario_sha256": hashlib.sha256(
                     args.config.read_bytes()
@@ -638,6 +946,11 @@ def main() -> None:
                 "steps_per_episode": num_steps,
                 "requested_episodes": args.episodes,
                 "completed_episodes": 0,
+                "full_length_episodes": 0,
+                "truncated_prefix_episodes": 0,
+                "discarded_episodes": 0,
+                "termination_reason_counts": termination_reason_counts,
+                "saved_transitions": 0,
                 "seed": args.seed,
                 "min_tip_height": args.min_tip_height,
                 "max_tip_speed": args.max_tip_speed,
@@ -647,13 +960,71 @@ def main() -> None:
                 "viewer_fps": args.viewer_fps if args.live else None,
                 "amplitude_levels": AMPLITUDE_LEVELS.tolist(),
                 "episode_peak_amplitudes": episode_amplitudes,
+                "episode_peak_action_rates": episode_peak_action_rates,
                 "excitation": args.excitation,
                 "action_description": (
-                    "coverage profile uses randomized minimum-jerk transfers, "
-                    "constant-action dwells, and local multisines in a "
-                    "six-mode discrete-sine spatial basis; all actions obey "
-                    "the downstream MPC limit |u|<=0.30"
+                    "coverage uses randomized minimum-jerk transfers, dwells "
+                    "and local multisines; rate_coverage uses controlled "
+                    "isolated low-amplitude pulses; targeted_rate_coverage "
+                    "uses isolated rate probes around non-zero 0.10...0.30 "
+                    "anchors. All actions use a six-mode discrete-sine "
+                    "spatial basis and obey |u|<=0.30"
                 ),
+                "valid_prefix_policy": {
+                    "enabled_for": [
+                        "rate_coverage",
+                        "targeted_rate_coverage",
+                    ],
+                    "minimum_transitions": args.min_valid_prefix_steps,
+                    "invalid_transition_included": False,
+                },
+                "targeted_rate_profile": {
+                    "action_magnitude_levels": (
+                        TARGETED_ACTION_MAGNITUDE_LEVELS.tolist()
+                    ),
+                    "action_magnitude_probabilities": (
+                        TARGETED_ACTION_MAGNITUDE_PROBABILITIES.tolist()
+                    ),
+                    "action_rate_levels": TARGETED_ACTION_RATE_LEVELS.tolist(),
+                    "action_rate_probabilities": (
+                        TARGETED_ACTION_RATE_PROBABILITIES.tolist()
+                    ),
+                    "probe_count_per_anchor": [2, 4],
+                    "slow_entry_and_recovery_rate": 0.005,
+                },
+                "action_rate_coverage": {
+                    "definition": (
+                        "per-transition max absolute component change from "
+                        "the previous applied action; previous action is zero "
+                        "at each episode boundary"
+                    ),
+                    "histogram_edges": (
+                        ACTION_RATE_HISTOGRAM_EDGES.tolist()
+                    ),
+                    "histogram_counts": action_rate_histogram.tolist(),
+                    "maximum": 0.0,
+                },
+                "action_magnitude_coverage": {
+                    "definition": "per-transition max absolute action component",
+                    "histogram_edges": (
+                        ACTION_MAGNITUDE_HISTOGRAM_EDGES.tolist()
+                    ),
+                    "histogram_counts": action_magnitude_histogram.tolist(),
+                    "maximum": 0.0,
+                },
+                "joint_action_magnitude_rate_coverage": {
+                    "definition": (
+                        "2-D transition counts indexed first by applied "
+                        "action magnitude and second by action rate"
+                    ),
+                    "action_magnitude_edges": (
+                        ACTION_MAGNITUDE_HISTOGRAM_EDGES.tolist()
+                    ),
+                    "action_rate_edges": ACTION_RATE_HISTOGRAM_EDGES.tolist(),
+                    "histogram_counts": (
+                        joint_action_magnitude_rate_histogram.tolist()
+                    ),
+                },
             }
             write_metadata(args.output_dir / "metadata.json", metadata)
         elif initial_state.size != metadata["state_dim"]:
@@ -676,6 +1047,8 @@ def main() -> None:
         )
         next_states = np.empty_like(states)
         current_state = initial_state
+        valid_steps = 0
+        termination_reason = None
 
         for step_index, flat_action in enumerate(actions):
             frame_start = time.perf_counter()
@@ -690,6 +1063,7 @@ def main() -> None:
                 check_tip_height=check_tip_height,
             ):
                 episode_valid = False
+                termination_reason = "ground_clearance"
                 break
             tip_speed = float(
                 np.linalg.norm(
@@ -700,9 +1074,9 @@ def main() -> None:
             )
             if tip_speed > args.max_tip_speed:
                 episode_valid = False
+                termination_reason = "tip_speed"
                 break
             current_state = compact_state(soft_state)
-            next_states[step_index] = current_state
             if (
                 np.linalg.norm(
                     current_state[KOOPMAN_TIP_POSITION_SLICE] - initial_tip
@@ -710,7 +1084,10 @@ def main() -> None:
                 > args.max_tip_displacement
             ):
                 episode_valid = False
+                termination_reason = "tip_displacement"
                 break
+            next_states[step_index] = current_state
+            valid_steps = step_index + 1
             if viewer is not None:
                 update_live_viewer(
                     viewer,
@@ -720,14 +1097,42 @@ def main() -> None:
                     step_index % viewer_interval == 0,
                 )
 
-        if not episode_valid:
+        retain_prefix = (
+            not episode_valid
+            and args.excitation in {
+                "rate_coverage",
+                "targeted_rate_coverage",
+            }
+            and valid_steps >= args.min_valid_prefix_steps
+        )
+        if termination_reason is not None:
+            termination_reason_counts[termination_reason] += 1
+        if not episode_valid and not retain_prefix:
+            discarded_episode_count += 1
+            if metadata is not None:
+                metadata["discarded_episodes"] = discarded_episode_count
+                metadata["termination_reason_counts"] = (
+                    termination_reason_counts
+                )
+                write_metadata(args.output_dir / "metadata.json", metadata)
             if viewer is not None:
                 viewer.close()
             del muscle, env
             gc.collect()
             continue
 
-        if not np.isfinite(states).all() or not np.isfinite(next_states).all():
+        saved_steps = valid_steps if retain_prefix else num_steps
+        if saved_steps < 2:
+            raise RuntimeError("attempted to save fewer than two transitions")
+        saved_states = states[:saved_steps]
+        saved_actions = actions[:saved_steps].reshape(saved_steps, 18)
+        saved_next_states = next_states[:saved_steps]
+
+        if (
+            not np.isfinite(saved_states).all()
+            or not np.isfinite(saved_actions).all()
+            or not np.isfinite(saved_next_states).all()
+        ):
             raise ValueError(f"episode {episode_id} contains NaN or Inf")
 
         episode_path = (
@@ -735,18 +1140,70 @@ def main() -> None:
         )
         np.savez_compressed(
             episode_path,
-            state=states,
-            action=actions.reshape(num_steps, 18),
-            next_state=next_states,
+            state=saved_states,
+            action=saved_actions,
+            next_state=saved_next_states,
         )
 
+        previous_actions = np.vstack(
+            [np.zeros((1, 18), dtype=np.float32), saved_actions[:-1]]
+        )
+        action_rates = np.max(
+            np.abs(saved_actions - previous_actions), axis=1
+        )
+        action_magnitudes = np.max(np.abs(saved_actions), axis=1)
+        action_rate_histogram += np.histogram(
+            action_rates, bins=ACTION_RATE_HISTOGRAM_EDGES
+        )[0]
+        action_magnitude_histogram += np.histogram(
+            action_magnitudes, bins=ACTION_MAGNITUDE_HISTOGRAM_EDGES
+        )[0]
+        joint_action_magnitude_rate_histogram += np.histogram2d(
+            action_magnitudes,
+            action_rates,
+            bins=(
+                ACTION_MAGNITUDE_HISTOGRAM_EDGES,
+                ACTION_RATE_HISTOGRAM_EDGES,
+            ),
+        )[0].astype(np.int64)
+        episode_peak_amplitude = float(np.max(action_magnitudes))
+        episode_peak_action_rate = float(np.max(action_rates))
+        maximum_action_rate = max(maximum_action_rate, episode_peak_action_rate)
         episode_amplitudes.append(episode_peak_amplitude)
+        episode_peak_action_rates.append(episode_peak_action_rate)
         saved_episode_count += 1
+        saved_transition_count += saved_steps
+        if retain_prefix:
+            truncated_prefix_count += 1
+        else:
+            full_episode_count += 1
         metadata["completed_episodes"] = saved_episode_count
+        metadata["full_length_episodes"] = full_episode_count
+        metadata["truncated_prefix_episodes"] = truncated_prefix_count
+        metadata["discarded_episodes"] = discarded_episode_count
+        metadata["termination_reason_counts"] = termination_reason_counts
+        metadata["saved_transitions"] = saved_transition_count
+        metadata["action_rate_coverage"]["histogram_counts"] = (
+            action_rate_histogram.tolist()
+        )
+        metadata["action_rate_coverage"]["maximum"] = maximum_action_rate
+        metadata["action_magnitude_coverage"]["histogram_counts"] = (
+            action_magnitude_histogram.tolist()
+        )
+        metadata["action_magnitude_coverage"]["maximum"] = max(
+            episode_amplitudes
+        )
+        metadata["joint_action_magnitude_rate_coverage"][
+            "histogram_counts"
+        ] = joint_action_magnitude_rate_histogram.tolist()
         write_metadata(args.output_dir / "metadata.json", metadata)
+        suffix = (
+            f" | truncated={termination_reason}" if retain_prefix else ""
+        )
         print(
             f"[{episode_id + 1}/{args.episodes}] {episode_path} | "
-            f"transitions={num_steps} | peak={episode_peak_amplitude:.2f}"
+            f"transitions={saved_steps} | peak={episode_peak_amplitude:.3f} | "
+            f"peak_delta={episode_peak_action_rate:.3f}{suffix}"
         )
 
         if viewer is not None:
@@ -755,8 +1212,9 @@ def main() -> None:
         gc.collect()
 
     print(
-        f"Done: {saved_episode_count * num_steps} transitions in "
-        f"{saved_episode_count} episodes saved to {args.output_dir}"
+        f"Done: {saved_transition_count} transitions in "
+        f"{saved_episode_count} episodes ({full_episode_count} full, "
+        f"{truncated_prefix_count} safe prefixes) saved to {args.output_dir}"
     )
 
 
