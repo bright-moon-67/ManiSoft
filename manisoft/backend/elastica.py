@@ -438,12 +438,12 @@ class RodMeshSurfaceContactWithGridMethod(NoContact):
     --------
     How to define contact between rod and mesh_surface.
 
-    >>> simulator.detect_contact_between(rod, mesh_surface).using(
-    ...    RodMeshSurfaceContactWithGridMethod,
-    ...    k=1e4,
-    ...    nu=10,
-    ...    surface_tol=1e-2,
-    ... )
+    simulator.detect_contact_between(rod, mesh_surface).using(
+        RodMeshSurfaceContactWithGridMethod,
+        k=1e4,
+        nu=10,
+        surface_tol=1e-2,
+    )
     """
 
     def __init__(

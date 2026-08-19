@@ -15,8 +15,10 @@ conda create -n manisoft python=3.11
 conda activate manisoft
 pip install -e .
 
-# Install third-party dependencies
-cd third_party/pyelastica && git apply ../pyelastica.patch && cd ../..
+# Apply the one maintained compatibility patch to the pinned submodule.
+git -C third_party/pyelastica apply ../../patches/pyelastica_local.patch
+
+# Install third-party dependencies without replacing ManiSoft's tested pins.
 pip install --no-deps -e third_party/pyelastica -e third_party/liegroups
 ```
 
@@ -56,28 +58,22 @@ tar -xvf assets.tar
 rm assets.tar
 ```
 
-## Notes: Elastica Patch
+## Notes: PyElastica Compatibility Patch
 
-If `pyelastica` is installed following the instructions above, no manual modification is required.
+`patches/pyelastica_local.patch` is the only maintained PyElastica patch for
+this branch. It is tied to the pinned `third_party/pyelastica` submodule and
+makes exactly two compatibility changes:
 
-If you install `elastica` directly via pip, apply the following changes:
+1. convert mesh face normals to `float64` before the JIT-backed calculation;
+2. skip PyElastica's contact-order validity check used by ManiSoft's custom
+   rod/mesh contact implementation.
 
-### 1. Mesh Surface Adaptation
+Do not install a separate `elastica` wheel or make additional manual edits.
+After applying the patch, top-level `git status` showing modified content in
+`third_party/pyelastica` is expected. The patch must be applied only once. If
+unsure, the following command succeeds when it is already applied:
 
-Comment out the contact validity check in lines 67-75 of `elastica/modules/contact.py`.
-
-### 2. RodMeshSurfaceContact JIT Bug Fix
-
-Modify `elastica/mesh/mesh_initializer.py`:
-
-Add the following at line 82:
-
-```python
-self.mesh = self.mesh.triangulate()
-```
-
-Change line 92 to:
-
-```python
-self.face_normals = self.face_normal_calculation(self.mesh.face_normals.astype(np.float64))
+```bash
+git -C third_party/pyelastica apply --reverse --check \
+  ../../patches/pyelastica_local.patch
 ```

@@ -15,8 +15,10 @@ conda create -n manisoft python=3.11
 conda activate manisoft
 pip install -e .
 
-# Install third-party dependencies
-cd third_party/pyelastica && git apply ../pyelastica.patch && cd ../..
+# 向固定版本子模块应用唯一维护的兼容补丁
+git -C third_party/pyelastica apply ../../patches/pyelastica_local.patch
+
+# 安装子模块，不覆盖 ManiSoft 已验证的依赖版本
 pip install --no-deps -e third_party/pyelastica -e third_party/liegroups
 ```
 
@@ -54,24 +56,21 @@ tar -xvf assets.tar
 rm assets.tar
 ```
 
-## Notes: Elastica Patch
+## PyElastica 兼容补丁说明
 
-如果您按照上述说明正确安装 pyelastica，则不需要手动修改。
+`patches/pyelastica_local.patch` 是本分支唯一维护的 PyElastica
+补丁，与 `third_party/pyelastica` 固定子模块版本配套，只包含两处
+兼容修改：
 
-如果直接使用 pip 安装 elastica，则需要进行以下修改：
+1. 在 JIT 计算前将 mesh face normals 转换为 `float64`；
+2. 跳过 PyElastica 的 contact order 合法性检查，以便使用 ManiSoft
+   自定义的 rod/mesh contact。
 
-### 1. Mesh Surface Adaptation
-注释掉 `elastica/modules/contact.py` 第 67-75 行 contact 合法性检验。
+不要另行安装 `elastica` wheel，也不要再做其它手工修改。补丁应用后，
+顶层 `git status` 显示 `third_party/pyelastica` 含有修改是预期现象。
+补丁只能应用一次；不确定时，下列命令执行成功即表示已应用：
 
-### 2. RodMeshSurfaceContact JIT Bug Fix
-修改 `elastica/mesh/mesh_initializer.py`:
-
-第 82 行加入：
-```python
-self.mesh = self.mesh.triangulate()
-```
-
-第 92 行修改为：
-```python
-self.face_normals = self.face_normal_calculation(self.mesh.face_normals.astype(np.float64))
+```bash
+git -C third_party/pyelastica apply --reverse --check \
+  ../../patches/pyelastica_local.patch
 ```
