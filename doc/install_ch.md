@@ -15,7 +15,7 @@ conda create -n manisoft python=3.11
 conda activate manisoft
 pip install -e .
 
-# 向固定版本子模块应用唯一维护的兼容补丁
+# 向固定版本子模块应用权威兼容补丁
 git -C third_party/pyelastica apply ../../patches/pyelastica_local.patch
 
 # 安装子模块，不覆盖 ManiSoft 已验证的依赖版本
@@ -58,9 +58,14 @@ rm assets.tar
 
 ## PyElastica 兼容补丁说明
 
-`patches/pyelastica_local.patch` 是本分支唯一维护的 PyElastica
-补丁，与 `third_party/pyelastica` 固定子模块版本配套，只包含两处
-兼容修改：
+本分支有意保留两份内容完全相同的 PyElastica 补丁：
+
+- `patches/pyelastica_local.patch` 是本文安装命令使用的权威副本；
+- `third_party/pyelastica.patch` 是为兼容旧脚本和旧文档路径保留的镜像副本。
+
+两份文件必须保持逐字节一致。使用时任选一个路径即可，**不能两份都应用**，
+否则等同于重复应用同一补丁。该补丁与 `third_party/pyelastica` 固定子模块
+版本配套，只包含两处兼容修改：
 
 1. 在 JIT 计算前将 mesh face normals 转换为 `float64`；
 2. 跳过 PyElastica 的 contact order 合法性检查，以便使用 ManiSoft

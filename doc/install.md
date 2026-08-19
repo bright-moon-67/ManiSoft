@@ -15,7 +15,7 @@ conda create -n manisoft python=3.11
 conda activate manisoft
 pip install -e .
 
-# Apply the one maintained compatibility patch to the pinned submodule.
+# Apply the canonical compatibility patch to the pinned submodule.
 git -C third_party/pyelastica apply ../../patches/pyelastica_local.patch
 
 # Install third-party dependencies without replacing ManiSoft's tested pins.
@@ -60,9 +60,17 @@ rm assets.tar
 
 ## Notes: PyElastica Compatibility Patch
 
-`patches/pyelastica_local.patch` is the only maintained PyElastica patch for
-this branch. It is tied to the pinned `third_party/pyelastica` submodule and
-makes exactly two compatibility changes:
+This branch intentionally retains two copies of the same PyElastica patch:
+
+- `patches/pyelastica_local.patch` is the canonical copy used by these
+  installation instructions;
+- `third_party/pyelastica.patch` is a compatibility mirror retained for older
+  scripts and references.
+
+The two files must remain byte-for-byte identical. Choose either path, but
+apply only one of them; applying both means applying the same patch twice.
+The patch is tied to the pinned `third_party/pyelastica` submodule and makes
+exactly two compatibility changes:
 
 1. convert mesh face normals to `float64` before the JIT-backed calculation;
 2. skip PyElastica's contact-order validity check used by ManiSoft's custom
