@@ -66,6 +66,29 @@ TARGETED_ACTION_RATE_PROBABILITIES = np.array(
     [0.05, 0.10, 0.15, 0.25, 0.30, 0.15]
 )
 
+# Workspace collection deliberately spans a wider but still controlled range
+# of per-frame action changes than the original smooth ``coverage`` profile.
+# Slow ramps and constant holds supply near-equilibrium/low-speed transitions;
+# the sparse 0.02--0.04 tail excites faster dynamics without changing the
+# downstream MPC-compatible absolute action box.
+WORKSPACE_ACTION_RATE_LEVELS = np.array([0.002, 0.005, 0.010, 0.020, 0.040])
+WORKSPACE_ACTION_RATE_PROBABILITIES = np.array([0.15, 0.25, 0.30, 0.20, 0.10])
+WORKSPACE_TRANSFER_SPEED_LEVELS = np.array([0.05, 0.10, 0.20, 0.35])
+WORKSPACE_TRANSFER_SPEED_PROBABILITIES = np.array([0.20, 0.35, 0.30, 0.15])
+
+# Task-directed supplement for manipulation above the table.  These are
+# desired horizontal tip-speed bands, not hard commanded Cartesian speeds;
+# the anchor-to-anchor duration is chosen conservatively from the empirical
+# equilibrium displacement and is also limited by the requested action rate.
+TABLE_PLANE_SPEED_LEVELS = np.array([0.015, 0.030, 0.060, 0.120, 0.180])
+TABLE_PLANE_SPEED_PROBABILITIES = np.array([0.15, 0.30, 0.30, 0.20, 0.05])
+TABLE_PLANE_ACTION_RATE_LEVELS = np.array(
+    [0.001, 0.002, 0.005, 0.010, 0.020, 0.040]
+)
+TABLE_PLANE_ACTION_RATE_PROBABILITIES = np.array(
+    [0.20, 0.25, 0.25, 0.15, 0.10, 0.05]
+)
+
 
 def compact_state(
     state: SoftRobotState,
@@ -525,12 +548,483 @@ def targeted_rate_coverage_actions(
     return np.clip(actions, -0.30, 0.30).astype(np.float32)
 
 
+def load_workspace_anchor_library(
+    path: Path,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Load one safe, near-equilibrium action per reachable workspace voxel."""
+    with np.load(path) as data:
+        actions = np.asarray(data["actions"], dtype=np.float64)
+        positions = np.asarray(data["tip_positions"], dtype=np.float64)
+        voxel_indices = np.asarray(data["voxel_indices"], dtype=np.int64)
+    if actions.ndim == 2 and actions.shape[1] == 18:
+        actions = actions.reshape(-1, 6, 3)
+    if actions.ndim != 3 or actions.shape[1:] != (6, 3):
+        raise ValueError(
+            f"workspace anchor actions must have shape (N, 18) or "
+            f"(N, 6, 3), got {actions.shape}"
+        )
+    if positions.shape != (actions.shape[0], 3):
+        raise ValueError(
+            "workspace anchor tip_positions must have shape "
+            f"({actions.shape[0]}, 3), got {positions.shape}"
+        )
+    if voxel_indices.shape != (actions.shape[0], 3):
+        raise ValueError(
+            "workspace anchor voxel_indices must have shape "
+            f"({actions.shape[0]}, 3), got {voxel_indices.shape}"
+        )
+    if actions.shape[0] == 0:
+        raise ValueError("workspace anchor library is empty")
+    if not np.all(np.isfinite(actions)) or not np.all(np.isfinite(positions)):
+        raise ValueError("workspace anchor library contains NaN or Inf")
+    if np.max(np.abs(actions)) > 0.300001:
+        raise ValueError("workspace anchor library violates |u| <= 0.30")
+    return actions, positions, voxel_indices
+
+
+def workspace_coverage_actions(
+    rng: np.random.Generator,
+    num_steps: int,
+    control_dt: float,
+    anchor_actions: np.ndarray,
+    anchor_positions: np.ndarray,
+    voxel_indices: np.ndarray,
+) -> np.ndarray:
+    """Visit reachable Cartesian voxels with a broad velocity spectrum.
+
+    The anchor library contains safe, low-speed actions mined one per occupied
+    3-D tip-position voxel.  Uniform sampling over unique voxels prevents the
+    upright equilibrium and other easy regions from dominating.  Each anchor
+    is approached from zero and left toward zero, making the route reproducible
+    and avoiding unverified direct transfers between distant configurations.
+    """
+    actions = np.zeros((num_steps, 6, 3), dtype=np.float64)
+    current = np.zeros((6, 3), dtype=np.float64)
+    cursor = 0
+
+    z_levels = np.unique(voxel_indices[:, 2])
+    z_order = rng.permutation(z_levels)
+    z_cursor = 0
+    z_members = {
+        int(level): np.flatnonzero(voxel_indices[:, 2] == level)
+        for level in z_levels
+    }
+    z_member_orders = {
+        int(level): rng.permutation(indices)
+        for level, indices in z_members.items()
+    }
+    z_member_cursors = {int(level): 0 for level in z_levels}
+
+    def next_anchor() -> tuple[np.ndarray, np.ndarray]:
+        nonlocal z_order, z_cursor
+        if z_cursor >= len(z_order):
+            z_order = rng.permutation(z_levels)
+            z_cursor = 0
+        level = int(z_order[z_cursor])
+        z_cursor += 1
+        member_cursor = z_member_cursors[level]
+        member_order = z_member_orders[level]
+        if member_cursor >= len(member_order):
+            member_order = rng.permutation(z_members[level])
+            z_member_orders[level] = member_order
+            member_cursor = 0
+        anchor_index = int(member_order[member_cursor])
+        z_member_cursors[level] = member_cursor + 1
+        return anchor_actions[anchor_index], anchor_positions[anchor_index]
+
+    def append_minimum_jerk(target: np.ndarray, target_delta: float) -> None:
+        nonlocal cursor, current
+        if cursor >= num_steps - 1:
+            return
+        difference = target - current
+        difference_peak = float(np.max(np.abs(difference)))
+        if difference_peak <= 0:
+            return
+        # The maximum derivative of minimum jerk is 1.875.  Size the segment
+        # so its discrete per-frame component change is approximately the
+        # requested level, then validate the generated trajectory explicitly.
+        requested_steps = max(
+            2,
+            int(np.ceil(1.875 * difference_peak / target_delta)),
+        )
+        steps = min(requested_steps, num_steps - 1 - cursor)
+        alpha = np.arange(1, steps + 1, dtype=np.float64) / requested_steps
+        blend = minimum_jerk(alpha)[:, None, None]
+        actions[cursor + 1:cursor + steps + 1] = current + blend * difference
+        cursor += steps
+        current = actions[cursor].copy()
+
+    def append_hold(duration_low: float, duration_high: float) -> None:
+        nonlocal cursor
+        if cursor >= num_steps - 1:
+            return
+        steps = min(
+            max(1, round(rng.uniform(duration_low, duration_high) / control_dt)),
+            num_steps - 1 - cursor,
+        )
+        actions[cursor + 1:cursor + steps + 1] = current
+        cursor += steps
+
+    def append_one_step(target: np.ndarray) -> None:
+        """Apply one bounded local probe at the 50 Hz control rate."""
+        nonlocal cursor, current
+        if cursor >= num_steps - 1:
+            return
+        cursor += 1
+        actions[cursor] = target
+        current = target.copy()
+
+    while cursor < num_steps - 1:
+        anchor, anchor_position = next_anchor()
+        transfer_distance = float(
+            np.linalg.norm(anchor_position - np.array([0.0, 0.0, 1.0]))
+        )
+        desired_tip_speed = float(
+            rng.choice(
+                WORKSPACE_TRANSFER_SPEED_LEVELS,
+                p=WORKSPACE_TRANSFER_SPEED_PROBABILITIES,
+            )
+        )
+        # 2.5 is deliberately more conservative than the theoretical 1.875
+        # minimum-jerk peak/mean ratio because the flexible arm can ring.
+        transfer_seconds = np.clip(
+            2.5 * transfer_distance / desired_tip_speed,
+            1.5,
+            12.0,
+        )
+        action_difference = float(np.max(np.abs(anchor - current)))
+        outbound_rate = max(
+            0.0005,
+            1.875 * action_difference
+            / max(2, round(transfer_seconds / control_dt)),
+        )
+        append_minimum_jerk(anchor, outbound_rate)
+        append_hold(0.4, 1.5)
+
+        # A small local excursion adds velocity and local linearization data
+        # around the spatial anchor, rather than only along zero-anchor rays.
+        if cursor < num_steps - 1 and rng.random() < 0.75:
+            local_anchor, _ = next_anchor()
+            direction = local_anchor - anchor
+            direction_peak = float(np.max(np.abs(direction)))
+            if direction_peak > 0:
+                local_amplitude = float(
+                    rng.choice(
+                        np.array([0.005, 0.010, 0.020, 0.030, 0.040]),
+                        p=np.array([0.10, 0.20, 0.30, 0.25, 0.15]),
+                    )
+                )
+                local_target = np.clip(
+                    anchor + direction * (local_amplitude / direction_peak),
+                    -0.30,
+                    0.30,
+                )
+                append_one_step(local_target)
+                append_hold(0.10, 0.35)
+                local_rate = float(
+                    rng.choice(
+                        WORKSPACE_ACTION_RATE_LEVELS[1:],
+                        p=(
+                            WORKSPACE_ACTION_RATE_PROBABILITIES[1:]
+                            / WORKSPACE_ACTION_RATE_PROBABILITIES[1:].sum()
+                        ),
+                    )
+                )
+                append_minimum_jerk(anchor, local_rate)
+                append_hold(0.15, 0.60)
+
+        inbound_rate = outbound_rate
+        append_minimum_jerk(np.zeros((6, 3), dtype=np.float64), inbound_rate)
+        append_hold(0.2, 0.8)
+
+    actions[0] = 0.0
+    actions = np.clip(actions, -0.30, 0.30)
+    generated_rates = np.max(
+        np.abs(np.diff(actions.reshape(num_steps, -1), axis=0)), axis=1
+    )
+    if generated_rates.size and np.max(generated_rates) > 0.045:
+        raise RuntimeError(
+            "workspace excitation exceeded its 0.04 action-rate design "
+            f"margin: {np.max(generated_rates):.6f}"
+        )
+    return actions.astype(np.float32)
+
+
+def table_plane_actions(
+    rng: np.random.Generator,
+    num_steps: int,
+    control_dt: float,
+    anchor_actions: np.ndarray,
+    anchor_positions: np.ndarray,
+    *,
+    z_min: float,
+    z_max: float,
+    x_min: float,
+    x_max: float,
+    y_min: float,
+    y_max: float,
+    neighbor_xy_min: float,
+    neighbor_xy_max: float,
+    neighbor_z_max: float,
+    x_direction_repeats: int,
+    y_direction_repeats: int,
+    speed_scale: float,
+    hold_seconds_min: float,
+    hold_seconds_max: float,
+) -> np.ndarray:
+    """Generate sustained near-table lateral motion between safe anchors.
+
+    Unlike :func:`workspace_coverage_actions`, this profile enters the task
+    band once and then remains there. Subsequent targets are empirical
+    near-equilibrium anchors with similar height, selected in a balanced
+    +x/-x/+y/-y order. Long minimum-jerk transfers provide complete H=10,
+    K=20 windows whose history and rollout both remain near the table.
+    """
+
+    if not (
+        z_min < z_max
+        and x_min < x_max
+        and y_min < y_max
+        and 0 < neighbor_xy_min < neighbor_xy_max
+        and neighbor_z_max > 0
+        and x_direction_repeats > 0
+        and y_direction_repeats > 0
+        and speed_scale > 0
+        and 0 <= hold_seconds_min <= hold_seconds_max
+    ):
+        raise ValueError("invalid table-plane workspace bounds")
+
+    eligible = np.flatnonzero(
+        (anchor_positions[:, 2] > z_min)
+        & (anchor_positions[:, 2] <= z_max)
+        & (anchor_positions[:, 0] >= x_min)
+        & (anchor_positions[:, 0] <= x_max)
+        & (anchor_positions[:, 1] >= y_min)
+        & (anchor_positions[:, 1] <= y_max)
+    )
+    if eligible.size < 8:
+        raise ValueError(
+            "table-plane bounds leave too few safe anchors: "
+            f"{eligible.size}; need at least 8"
+        )
+
+    positions = anchor_positions[eligible]
+    targets = anchor_actions[eligible]
+    actions = np.zeros((num_steps, 6, 3), dtype=np.float64)
+    current_action = np.zeros((6, 3), dtype=np.float64)
+    cursor = 0
+
+    def append_minimum_jerk(target: np.ndarray, requested_steps: int) -> None:
+        nonlocal cursor, current_action
+        if cursor >= num_steps - 1:
+            return
+        difference = target - current_action
+        if not np.any(difference):
+            return
+        requested_steps = max(2, int(requested_steps))
+        steps = min(requested_steps, num_steps - 1 - cursor)
+        alpha = np.arange(1, steps + 1, dtype=np.float64) / requested_steps
+        blend = minimum_jerk(alpha)[:, None, None]
+        actions[cursor + 1:cursor + steps + 1] = (
+            current_action + blend * difference
+        )
+        cursor += steps
+        current_action = actions[cursor].copy()
+
+    def append_hold(duration_low: float, duration_high: float) -> None:
+        nonlocal cursor
+        if cursor >= num_steps - 1:
+            return
+        steps = min(
+            max(1, round(rng.uniform(duration_low, duration_high) / control_dt)),
+            num_steps - 1 - cursor,
+        )
+        actions[cursor + 1:cursor + steps + 1] = current_action
+        cursor += steps
+
+    def sector_mask(delta_xy: np.ndarray, sector: int) -> np.ndarray:
+        dx = delta_xy[:, 0]
+        dy = delta_xy[:, 1]
+        x_dominant = np.abs(dx) >= np.abs(dy)
+        if sector == 0:
+            return x_dominant & (dx > 0)
+        if sector == 1:
+            return x_dominant & (dx < 0)
+        if sector == 2:
+            return (~x_dominant) & (dy > 0)
+        return (~x_dominant) & (dy < 0)
+
+    def directional_candidates(
+        current_index: int,
+        sector: int,
+        *,
+        distance_min: float,
+        distance_max: float,
+        z_distance_max: float,
+    ) -> np.ndarray:
+        delta = positions - positions[current_index]
+        xy_distance = np.linalg.norm(delta[:, :2], axis=1)
+        z_distance = np.abs(delta[:, 2])
+        directional = sector_mask(delta[:, :2], sector)
+        return np.flatnonzero(
+            directional
+            & (xy_distance >= distance_min)
+            & (xy_distance <= distance_max)
+            & (z_distance <= z_distance_max)
+        )
+
+    def select_neighbor(current_index: int, sector: int) -> int:
+        delta = positions - positions[current_index]
+        xy_distance = np.linalg.norm(delta[:, :2], axis=1)
+        candidates = directional_candidates(
+            current_index,
+            sector,
+            distance_min=neighbor_xy_min,
+            distance_max=neighbor_xy_max,
+            z_distance_max=neighbor_z_max,
+        )
+        if not candidates.size:
+            candidates = directional_candidates(
+                current_index,
+                sector,
+                distance_min=0.75 * neighbor_xy_min,
+                distance_max=1.75 * neighbor_xy_max,
+                z_distance_max=1.5 * neighbor_z_max,
+            )
+        if not candidates.size:
+            # At a workspace boundary the requested sign may be impossible.
+            # Reverse the sign but keep the requested x/y axis, so sparse
+            # fore/aft geometry does not silently degrade into lateral motion.
+            opposite_sector = sector ^ 1
+            candidates = directional_candidates(
+                current_index,
+                opposite_sector,
+                distance_min=neighbor_xy_min,
+                distance_max=neighbor_xy_max,
+                z_distance_max=neighbor_z_max,
+            )
+        if not candidates.size:
+            candidates = directional_candidates(
+                current_index,
+                sector ^ 1,
+                distance_min=0.75 * neighbor_xy_min,
+                distance_max=1.75 * neighbor_xy_max,
+                z_distance_max=1.5 * neighbor_z_max,
+            )
+        if not candidates.size:
+            z_distance = np.abs(delta[:, 2])
+            candidates = np.flatnonzero(
+                (xy_distance >= neighbor_xy_min)
+                & (xy_distance <= neighbor_xy_max)
+                & (z_distance <= neighbor_z_max)
+            )
+        if not candidates.size:
+            raise RuntimeError(
+                "table-plane anchor has no usable near-height neighbor: "
+                f"position={positions[current_index].tolist()}"
+            )
+        # Prefer useful displacements without always selecting the most remote
+        # pair; independent episode seeds provide spatial diversity.
+        weights = xy_distance[candidates]
+        weights = weights / weights.sum()
+        return int(rng.choice(candidates, p=weights))
+
+    current_index = int(rng.integers(eligible.size))
+    entry_target = targets[current_index]
+    entry_distance = float(
+        np.linalg.norm(positions[current_index] - np.array([0.0, 0.0, 1.0]))
+    )
+    entry_seconds = float(np.clip(2.5 * entry_distance / 0.10, 6.0, 14.0))
+    entry_action_difference = float(
+        np.max(np.abs(entry_target - current_action))
+    )
+    entry_steps = max(
+        round(entry_seconds / control_dt),
+        int(np.ceil(1.875 * entry_action_difference / 0.002)),
+    )
+    append_minimum_jerk(entry_target, entry_steps)
+    append_hold(0.8, 1.5)
+
+    sector_template = np.asarray(
+        [0, 1] * x_direction_repeats
+        + [2, 3] * y_direction_repeats,
+        dtype=np.int64,
+    )
+    sector_order = rng.permutation(sector_template)
+    sector_cursor = 0
+    while cursor < num_steps - 1:
+        if sector_cursor >= len(sector_order):
+            sector_order = rng.permutation(sector_template)
+            sector_cursor = 0
+        sector = int(sector_order[sector_cursor])
+        sector_cursor += 1
+        next_index = select_neighbor(current_index, sector)
+        displacement = positions[next_index] - positions[current_index]
+        horizontal_distance = float(np.linalg.norm(displacement[:2]))
+        vertical_distance = float(abs(displacement[2]))
+        desired_horizontal_speed = speed_scale * float(
+            rng.choice(
+                TABLE_PLANE_SPEED_LEVELS,
+                p=TABLE_PLANE_SPEED_PROBABILITIES,
+            )
+        )
+        desired_action_rate = float(
+            rng.choice(
+                TABLE_PLANE_ACTION_RATE_LEVELS,
+                p=TABLE_PLANE_ACTION_RATE_PROBABILITIES,
+            )
+        )
+        target = targets[next_index]
+        action_difference = float(np.max(np.abs(target - current_action)))
+        spatial_steps = int(
+            np.ceil(
+                2.2
+                * horizontal_distance
+                / desired_horizontal_speed
+                / control_dt
+            )
+        )
+        vertical_steps = int(
+            np.ceil(2.2 * vertical_distance / 0.04 / control_dt)
+        )
+        action_steps = int(
+            np.ceil(1.875 * action_difference / desired_action_rate)
+        )
+        append_minimum_jerk(
+            target,
+            max(
+                round(0.8 / control_dt),
+                spatial_steps,
+                vertical_steps,
+                action_steps,
+            ),
+        )
+        current_index = next_index
+        append_hold(hold_seconds_min, hold_seconds_max)
+
+    actions[0] = 0.0
+    actions = np.clip(actions, -0.30, 0.30)
+    generated_rates = np.max(
+        np.abs(np.diff(actions.reshape(num_steps, -1), axis=0)), axis=1
+    )
+    if generated_rates.size and np.max(generated_rates) > 0.040001:
+        raise RuntimeError(
+            "table-plane excitation exceeded max |delta u|=0.04: "
+            f"{np.max(generated_rates):.6f}"
+        )
+    return actions.astype(np.float32)
+
+
 def generate_actions(
     rng: np.random.Generator,
     num_steps: int,
     control_dt: float,
     peak_amplitude: float,
     excitation: str = "balanced",
+    workspace_anchor_actions: np.ndarray | None = None,
+    workspace_anchor_positions: np.ndarray | None = None,
+    workspace_voxel_indices: np.ndarray | None = None,
+    table_plane_bounds: dict[str, float] | None = None,
 ) -> np.ndarray:
     """Generate smooth, spatially coherent and full-rank 18-D actions.
 
@@ -541,6 +1035,10 @@ def generate_actions(
       max |delta u| from 0.002 to 0.10 around the successful MPC range.
     - "targeted_rate_coverage": isolated 0.01--0.10 rate probes around
       non-zero 0.10--0.30 action anchors for targeted OOD supplementation.
+    - "workspace": z-stratified safe anchors, speed-aware global transfers,
+      and local one-step probes spanning max |delta u|=0.005--0.04.
+    - "table_plane": enter a low task band once, then traverse near-height
+      anchor neighbors in balanced lateral/fore-aft directions.
     - "balanced": waypoints (0.375-1.25 s) + multisine (0.2-3.0 Hz).
     - "fast": waypoints (0.1-0.3 s) + multisine (2-10 Hz).
     - "reference": 2x the physical LuMo pressure collector in
@@ -553,6 +1051,34 @@ def generate_actions(
         return rate_coverage_actions(rng, num_steps, control_dt)
     if excitation == "targeted_rate_coverage":
         return targeted_rate_coverage_actions(rng, num_steps, control_dt)
+    if excitation in {"workspace", "table_plane"}:
+        if (
+            workspace_anchor_actions is None
+            or workspace_anchor_positions is None
+            or workspace_voxel_indices is None
+        ):
+            raise ValueError(
+                f"{excitation} excitation requires a workspace anchor library"
+            )
+        if excitation == "table_plane":
+            if table_plane_bounds is None:
+                raise ValueError("table_plane excitation requires task bounds")
+            return table_plane_actions(
+                rng,
+                num_steps,
+                control_dt,
+                workspace_anchor_actions,
+                workspace_anchor_positions,
+                **table_plane_bounds,
+            )
+        return workspace_coverage_actions(
+            rng,
+            num_steps,
+            control_dt,
+            workspace_anchor_actions,
+            workspace_anchor_positions,
+            workspace_voxel_indices,
+        )
     if excitation == "fast":
         knot_range = (0.1, 0.3)
         freq_low, freq_high = 2.0, (6.0, 10.0)
@@ -678,6 +1204,8 @@ def parse_args() -> argparse.Namespace:
             "coverage",
             "rate_coverage",
             "targeted_rate_coverage",
+            "workspace",
+            "table_plane",
             "balanced",
             "fast",
             "reference",
@@ -691,7 +1219,10 @@ def parse_args() -> argparse.Namespace:
             "max |delta u|=0.002...0.10 for unconstrained BC-KMPC), "
             "'targeted_rate_coverage' (isolated max |delta u|=0.01...0.10 "
             "probes around non-zero |u|=0.10...0.30 anchors for targeted "
-            "OOD supplementation), "
+            "OOD supplementation), 'workspace' (uniform reachable-voxel "
+            "anchors with max |delta u|=0.002...0.04), "
+            "'table_plane' (sustained low-height lateral motion between "
+            "nearby safe anchors), "
             "'balanced' (slow waypoints + 0.1-1.5 Hz multisine), 'fast' "
             "(fast waypoints + 1-5 Hz multisine), 'reference' "
             "(5-20 s cycles matching the physical pressure collector), or "
@@ -699,6 +1230,39 @@ def parse_args() -> argparse.Namespace:
             "the closed-loop MPC operating region)."
         ),
     )
+    parser.add_argument(
+        "--workspace-anchor-file",
+        type=Path,
+        help=(
+            "NPZ library produced by build_workspace_action_library.py; "
+            "required when --excitation workspace or table_plane is selected."
+        ),
+    )
+    parser.add_argument("--table-plane-z-min", type=float, default=0.44)
+    parser.add_argument("--table-plane-z-max", type=float, default=0.60)
+    parser.add_argument("--table-plane-x-min", type=float, default=-0.50)
+    parser.add_argument("--table-plane-x-max", type=float, default=0.50)
+    parser.add_argument("--table-plane-y-min", type=float, default=0.15)
+    parser.add_argument("--table-plane-y-max", type=float, default=0.82)
+    parser.add_argument(
+        "--table-plane-neighbor-xy-min", type=float, default=0.04
+    )
+    parser.add_argument(
+        "--table-plane-neighbor-xy-max", type=float, default=0.20
+    )
+    parser.add_argument(
+        "--table-plane-neighbor-z-max", type=float, default=0.04
+    )
+    parser.add_argument("--table-plane-x-direction-repeats", type=int, default=1)
+    parser.add_argument("--table-plane-y-direction-repeats", type=int, default=1)
+    parser.add_argument(
+        "--table-plane-speed-scale",
+        type=float,
+        default=1.0,
+        help="Multiply table-plane target horizontal speed levels.",
+    )
+    parser.add_argument("--table-plane-hold-seconds-min", type=float, default=0.35)
+    parser.add_argument("--table-plane-hold-seconds-max", type=float, default=1.0)
     parser.add_argument(
         "--max-tip-displacement",
         type=float,
@@ -714,7 +1278,7 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=32,
         help=(
-            "For rate-coverage profiles, retain the safe prefix of an "
+            "For rate/workspace profiles, retain the safe prefix of an "
             "episode that later violates a safety check when it has at least "
             "this many transitions (default 32, enough for H=10 and K=20)."
         ),
@@ -759,6 +1323,57 @@ def main() -> None:
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
     rng = np.random.default_rng(args.seed)
+    workspace_anchor_actions = None
+    workspace_anchor_positions = None
+    workspace_voxel_indices = None
+    table_plane_bounds = {
+        "z_min": args.table_plane_z_min,
+        "z_max": args.table_plane_z_max,
+        "x_min": args.table_plane_x_min,
+        "x_max": args.table_plane_x_max,
+        "y_min": args.table_plane_y_min,
+        "y_max": args.table_plane_y_max,
+        "neighbor_xy_min": args.table_plane_neighbor_xy_min,
+        "neighbor_xy_max": args.table_plane_neighbor_xy_max,
+        "neighbor_z_max": args.table_plane_neighbor_z_max,
+        "x_direction_repeats": args.table_plane_x_direction_repeats,
+        "y_direction_repeats": args.table_plane_y_direction_repeats,
+        "speed_scale": args.table_plane_speed_scale,
+        "hold_seconds_min": args.table_plane_hold_seconds_min,
+        "hold_seconds_max": args.table_plane_hold_seconds_max,
+    }
+    if not (
+        args.table_plane_z_min < args.table_plane_z_max
+        and args.table_plane_x_min < args.table_plane_x_max
+        and args.table_plane_y_min < args.table_plane_y_max
+        and 0
+        < args.table_plane_neighbor_xy_min
+        < args.table_plane_neighbor_xy_max
+        and args.table_plane_neighbor_z_max > 0
+        and args.table_plane_x_direction_repeats > 0
+        and args.table_plane_y_direction_repeats > 0
+        and args.table_plane_speed_scale > 0
+        and 0
+        <= args.table_plane_hold_seconds_min
+        <= args.table_plane_hold_seconds_max
+    ):
+        raise ValueError("invalid table-plane bounds")
+    if args.excitation in {"workspace", "table_plane"}:
+        if args.workspace_anchor_file is None:
+            raise ValueError(
+                "--workspace-anchor-file is required for "
+                "workspace/table_plane excitation"
+            )
+        (
+            workspace_anchor_actions,
+            workspace_anchor_positions,
+            workspace_voxel_indices,
+        ) = load_workspace_anchor_library(args.workspace_anchor_file)
+        if np.min(workspace_anchor_positions[:, 2]) <= args.min_tip_height:
+            raise ValueError(
+                "workspace anchor library contains a tip at or below "
+                f"--min-tip-height={args.min_tip_height}"
+            )
     check_tip_height = not args.no_tip_height_check
     num_steps = round(args.episode_seconds * args.control_hz)
     if num_steps < 2:
@@ -962,18 +1577,56 @@ def main() -> None:
                 "episode_peak_amplitudes": episode_amplitudes,
                 "episode_peak_action_rates": episode_peak_action_rates,
                 "excitation": args.excitation,
+                "workspace_anchor_file": (
+                    str(args.workspace_anchor_file.resolve())
+                    if args.workspace_anchor_file is not None
+                    else None
+                ),
+                "workspace_anchor_count": (
+                    int(workspace_anchor_actions.shape[0])
+                    if workspace_anchor_actions is not None
+                    else None
+                ),
+                "workspace_unique_voxel_count": (
+                    int(np.unique(workspace_voxel_indices, axis=0).shape[0])
+                    if workspace_voxel_indices is not None
+                    else None
+                ),
+                "table_plane_profile": {
+                    **table_plane_bounds,
+                    "horizontal_speed_levels": (
+                        TABLE_PLANE_SPEED_LEVELS.tolist()
+                    ),
+                    "horizontal_speed_probabilities": (
+                        TABLE_PLANE_SPEED_PROBABILITIES.tolist()
+                    ),
+                    "action_rate_levels": (
+                        TABLE_PLANE_ACTION_RATE_LEVELS.tolist()
+                    ),
+                    "action_rate_probabilities": (
+                        TABLE_PLANE_ACTION_RATE_PROBABILITIES.tolist()
+                    ),
+                    "direction_schedule": (
+                        "balanced_permutation_of_+x_-x_+y_-y"
+                    ),
+                },
                 "action_description": (
                     "coverage uses randomized minimum-jerk transfers, dwells "
                     "and local multisines; rate_coverage uses controlled "
                     "isolated low-amplitude pulses; targeted_rate_coverage "
                     "uses isolated rate probes around non-zero 0.10...0.30 "
-                    "anchors. All actions use a six-mode discrete-sine "
-                    "spatial basis and obey |u|<=0.30"
+                    "anchors; workspace uses z-stratified reachable-voxel "
+                    "anchors, speed-aware transfers, and local 0.005...0.04 "
+                    "rate probes; table_plane stays near the table and moves "
+                    "between near-height lateral neighbors. All actions obey "
+                    "|u|<=0.30"
                 ),
                 "valid_prefix_policy": {
                     "enabled_for": [
                         "rate_coverage",
                         "targeted_rate_coverage",
+                        "workspace",
+                        "table_plane",
                     ],
                     "minimum_transitions": args.min_valid_prefix_steps,
                     "invalid_transition_included": False,
@@ -1034,7 +1687,15 @@ def main() -> None:
             rng.choice(AMPLITUDE_LEVELS, p=AMPLITUDE_PROBABILITIES)
         )
         actions = generate_actions(
-            rng, num_steps, control_dt, peak_amplitude, args.excitation
+            rng,
+            num_steps,
+            control_dt,
+            peak_amplitude,
+            args.excitation,
+            workspace_anchor_actions=workspace_anchor_actions,
+            workspace_anchor_positions=workspace_anchor_positions,
+            workspace_voxel_indices=workspace_voxel_indices,
+            table_plane_bounds=table_plane_bounds,
         )
         episode_peak_amplitude = float(np.max(np.abs(actions)))
         if episode_peak_amplitude > 0.300001:
@@ -1102,6 +1763,8 @@ def main() -> None:
             and args.excitation in {
                 "rate_coverage",
                 "targeted_rate_coverage",
+                "workspace",
+                "table_plane",
             }
             and valid_steps >= args.min_valid_prefix_steps
         )
