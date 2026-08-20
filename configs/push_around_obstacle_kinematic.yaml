@@ -1,0 +1,143 @@
+# Kinematic push-around-obstacle task.
+#
+# IMPORTANT: ``objects`` remains empty.  PyElastica therefore simulates the
+# exact same bare arm used by the Koopman data collector.  The obstacle and
+# target below are task/visual state only: collision is evaluated by the Gym
+# task wrapper and, after contact, the light cube follows the tip without
+# exerting force on the arm.
+backend:
+  dt: 0.0002
+  enable_damping: true
+  enable_friction: false
+  enable_gravity: true
+  fix_robot_end: true
+  type: ElasticaBackend
+environment:
+  max_step: 110000
+  update_interval: 100
+renderer: null
+softrobot:
+  asset: softrobot
+  size: [-1, -0.8]
+  damping_constant: 1
+  density: 1000
+  direction: [0, 0, 1]
+  length: 1
+  normal: [1, 0, 0]
+  num_elements: 20
+  poisson_ratio: 0.5
+  radius: 0.05
+  start: [0, 0, 0]
+  youngs_modulus: 10000000.0
+  gripper: null
+objects: []
+
+task:
+  type: kinematic_push_around_obstacle
+  control_dt: 0.02
+  table:
+    surface_z: 0.39
+    x_bounds: [-0.60, 0.60]
+    y_bounds: [0.20, 0.80]
+  obstacle:
+    minimum: [-0.15, 0.38, 0.39]
+    maximum: [0.15, 0.54, 0.59]
+  target:
+    initial_center: [0.0, 0.64, 0.4225]
+    size: [0.065, 0.065, 0.065]
+  goal_center: [0.0, 0.74, 0.4225]
+  goal_radius: 0.045
+  work_z_bounds: [0.415, 0.58]
+  route:
+    # All routing gates remain inside the 1 m arm's reach.  The high-before
+    # point biases lateral motion first; the high-after point lies around the
+    # obstacle side rather than above its center.
+    side_x: 0.54
+    before_y: 0.16
+    after_y: 0.59
+    # First move laterally while the arm remains above the obstacle;
+    # descending early makes the arm body cut through the box even when the
+    # endpoint itself is outside it.
+    high_z: 0.82
+    after_high_z: 0.57
+    side_low_z: 0.43
+    contact_z: 0.4225
+    # The fixed Koopman expert has roughly 5--7 cm steady tracking error for
+    # these large transients. This tolerance is used only for the three safe
+    # routing gates; actual cube contact and final success use their own tight
+    # geometric thresholds.
+    waypoint_tolerances: [0.060, 0.100, 0.080]
+  contact:
+    tip_radius: 0.024
+    margin: 0.010
+    latch: true
+  collision:
+    # The requested task constrains the end effector to route around the box.
+    # ``whole_arm`` remains supported and is always reported for diagnostics.
+    scope: tip
+    arm_radius: 0.024
+    safety_margin: 0.0
+    terminate: true
+  success_streak: 5
+  reward:
+    route_progress: 2.0
+    object_progress: 8.0
+    step: -0.01
+    action: -0.001
+    contact: 3.0
+    success: 20.0
+    collision: -20.0
+
+visual_scene:
+  description: >-
+    Bare soft arm routes around a fixed box, touches a lightweight cube, and
+    kinematically carries it to the green goal without contact back-reaction.
+  settle_seconds: 1.0
+  floor:
+    rgba: [0.80, 0.79, 0.76, 1.0]
+    size: [2.0, 2.0, 0.1]
+  background:
+    rgb1: [0.76, 0.77, 0.79]
+    rgb2: [0.92, 0.92, 0.92]
+  softrobot_visual:
+    body_radius: 0.024
+    band_radius: 0.028
+    band_length: 0.013
+    pipe_offset: 0.027
+    pipe_radius: 0.0035
+    body_rgba: [0.50, 0.50, 0.50, 1.0]
+    detail_rgba: [0.025, 0.025, 0.025, 1.0]
+  camera:
+    look_at: [0.0, 0.42, 0.45]
+    distance: 1.75
+    azimuth_start: 145.0
+    azimuth_end: 35.0
+    elevation_start: -22.0
+    elevation_end: -32.0
+  objects:
+  - name: table
+    role: support
+    asset: table
+    position: [0.0, 0.5, 0.195]
+    rotation: [0.0, 0.0, 0.0]
+    size: [1.2, 0.6, 0.39]
+    rgba: [0.72, 0.72, 0.70, 1.0]
+  - name: fixed_obstacle
+    role: obstacle
+    asset: plasticbox0
+    position: [0.0, 0.46, 0.39]
+    rotation: [0.0, 0.0, 0.0]
+    size: [0.30, 0.16, 0.20]
+    rgba: [0.92, 0.28, 0.12, 1.0]
+  - name: push_target
+    role: target
+    asset: rubikscube0
+    position: [0.0, 0.64, 0.39]
+    rotation: [0.0, 0.0, 0.0]
+    size: [0.065, 0.065, 0.065]
+    rgba: [0.10, 0.55, 0.95, 1.0]
+  goal:
+    position: [0.0, 0.74, 0.394]
+    radius: 0.045
+    height: 0.004
+    rgba: [0.12, 0.90, 0.28, 0.72]

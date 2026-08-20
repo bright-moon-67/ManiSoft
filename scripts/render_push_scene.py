@@ -1,4 +1,4 @@
-"""Render the visual-only push-around-obstacle task with MuJoCo.
+"""Render the push-around-obstacle task or a recorded task trajectory.
 
 This renderer deliberately keeps the PyElastica simulation object-free.  It
 loads the original ManiSoft table/object meshes into a separate MuJoCo scene
@@ -37,10 +37,28 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument(
+        "--trajectory",
+        type=Path,
+        default=None,
+        help="NPZ produced by evaluate_manisoft_kinematic_push.py.",
+    )
+    parser.add_argument("--episode", type=int, default=0)
     parser.add_argument("--width", type=int, default=640)
     parser.add_argument("--height", type=int, default=480)
     parser.add_argument("--fps", type=int, default=24)
-    parser.add_argument("--duration", type=float, default=6.0)
+    parser.add_argument(
+        "--duration",
+        type=float,
+        default=None,
+        help="Output seconds. By default trajectory duration/speed or 6 s.",
+    )
+    parser.add_argument(
+        "--speed",
+        type=float,
+        default=2.0,
+        help="Trajectory playback speed; 2 renders twice real time.",
+    )
     parser.add_argument(
         "--legend",
         action="store_true",
@@ -204,7 +222,7 @@ def _smoothstep(value: float) -> float:
     return value * value * (3.0 - 2.0 * value)
 
 
-def _add_legend(frame: np.ndarray) -> np.ndarray:
+def _add_legend(frame: np.ndarray, trajectory: bool = False) -> np.ndarray:
     image = Image.fromarray(frame)
     draw = ImageDraw.Draw(image, "RGBA")
     panel_right = min(image.width - 14, 355)
@@ -232,7 +250,11 @@ def _add_legend(frame: np.ndarray) -> np.ndarray:
         x += int(label_width) + 32
     draw.text(
         (26, 72),
-        "visual-only objects; contact physics intentionally disabled",
+        (
+            "cube follows tip; contact force on arm intentionally disabled"
+            if trajectory
+            else "visual scene; robot physics remains object-free"
+        ),
         fill=(210, 218, 228, 255),
     )
     return np.asarray(image)
@@ -245,11 +267,59 @@ def render_video(args: argparse.Namespace) -> tuple[Path, Path]:
         args.config,
         float(scene_config.get("settle_seconds", 0.0)),
     )
+    positions = np.asarray(state.element_positions, dtype=np.float32)[None, ...]
+    directors = np.asarray(state.element_directors, dtype=np.float32)[None, ...]
+    target_centers = None
+    control_hz = 50.0
+    if args.trajectory is not None:
+        trajectory_path = args.trajectory.expanduser().resolve()
+        if not trajectory_path.is_file():
+            raise FileNotFoundError(f"Missing trajectory: {trajectory_path}")
+        with np.load(trajectory_path, allow_pickle=False) as archive:
+            episode_ids = np.asarray(archive["episode_id"], dtype=np.int64)
+            selected = episode_ids == args.episode
+            if not np.any(selected):
+                raise ValueError(
+                    f"Trajectory contains no frames for episode {args.episode}"
+                )
+            positions = np.asarray(
+                archive["softrobot_positions"][selected], dtype=np.float32
+            )
+            directors = np.asarray(
+                archive["softrobot_directors"][selected], dtype=np.float32
+            )
+            target_centers = np.asarray(
+                archive["target_center"][selected], dtype=np.float32
+            )
+            if "control_hz" in archive:
+                control_hz = float(np.asarray(archive["control_hz"]))
+        if positions.shape[0] != directors.shape[0] or positions.shape[0] < 1:
+            raise ValueError("Trajectory arm arrays have inconsistent lengths")
     model, data = build_display_model(scene_config)
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    preview_path = args.output.with_name("scene_preview.png")
-    frame_count = max(2, int(round(args.duration * args.fps)))
+    preview_path = args.output.with_name(args.output.stem + "_preview.png")
+    if args.trajectory is None:
+        duration = 6.0 if args.duration is None else args.duration
+        source_indices = np.zeros(
+            max(2, int(round(duration * args.fps))), dtype=np.int64
+        )
+    else:
+        natural_duration = max(1.0 / control_hz, len(positions) / control_hz)
+        duration = (
+            natural_duration / args.speed
+            if args.duration is None
+            else args.duration
+        )
+        frame_count = max(2, int(round(duration * args.fps)))
+        maximum_source = min(
+            len(positions) - 1,
+            int(round(duration * control_hz * args.speed)),
+        )
+        source_indices = np.rint(
+            np.linspace(0, maximum_source, frame_count)
+        ).astype(np.int64)
+    frame_count = len(source_indices)
     camera_config = scene_config["camera"]
     camera = mujoco.MjvCamera()
     mujoco.mjv_defaultCamera(camera)
@@ -279,7 +349,16 @@ def render_video(args: argparse.Namespace) -> tuple[Path, Path]:
         width=args.width,
     )
     try:
-        for frame_index in range(frame_count):
+        target_body_id = mujoco.mj_name2id(
+            model, mujoco.mjtObj.mjOBJ_BODY, "push_target"
+        )
+        target_visual = next(
+            item
+            for item in scene_config["objects"]
+            if item["name"] == "push_target"
+        )
+        target_half_height = 0.5 * float(np.asarray(target_visual["size"])[2])
+        for frame_index, source_index in enumerate(source_indices):
             phase = frame_index / (frame_count - 1)
             blend = _smoothstep(phase)
             camera.azimuth = (
@@ -298,12 +377,17 @@ def render_video(args: argparse.Namespace) -> tuple[Path, Path]:
                     - camera_config["elevation_start"]
                 )
             )
+            if target_centers is not None:
+                target_position = target_centers[source_index].copy()
+                target_position[2] -= target_half_height
+                model.body_pos[target_body_id] = target_position
+                mujoco.mj_forward(model, data)
             renderer.update_scene(data, camera=camera)
             softrobot_visual = scene_config["softrobot_visual"]
             update_manisoft_softrobot_geoms(
                 renderer.scene,
-                state.element_positions,
-                state.element_directors,
+                positions[source_index],
+                directors[source_index],
                 body_radius=float(softrobot_visual["body_radius"]),
                 band_radius=float(softrobot_visual["band_radius"]),
                 band_length=float(softrobot_visual["band_length"]),
@@ -315,7 +399,7 @@ def render_video(args: argparse.Namespace) -> tuple[Path, Path]:
             )
             frame = renderer.render()
             if args.legend:
-                frame = _add_legend(frame)
+                frame = _add_legend(frame, trajectory=args.trajectory is not None)
             writer.append_data(frame)
             if frame_index == 0:
                 imageio.imwrite(preview_path, frame)
@@ -330,8 +414,10 @@ def main() -> None:
     args = parse_args()
     if args.width <= 0 or args.height <= 0:
         raise ValueError("width and height must be positive")
-    if args.fps <= 0 or args.duration <= 0:
+    if args.fps <= 0 or (args.duration is not None and args.duration <= 0):
         raise ValueError("fps and duration must be positive")
+    if args.speed <= 0:
+        raise ValueError("speed must be positive")
     output, preview = render_video(args)
     print(f"video: {output}")
     print(f"preview: {preview}")
