@@ -36,37 +36,31 @@ task:
   type: kinematic_push_around_obstacle
   control_dt: 0.02
   table:
-    surface_z: 0.39
-    x_bounds: [-0.60, 0.60]
-    y_bounds: [0.20, 0.80]
+    surface_z: 0.36
+    x_bounds: [-0.55, 0.55]
+    y_bounds: [0.42, 0.86]
   obstacle:
-    minimum: [-0.15, 0.38, 0.39]
-    maximum: [0.15, 0.54, 0.59]
+    minimum: [-0.05, 0.535, 0.36]
+    maximum: [0.05, 0.685, 0.41]
   target:
-    initial_center: [0.0, 0.64, 0.4225]
-    size: [0.065, 0.065, 0.065]
-  goal_center: [0.0, 0.74, 0.4225]
-  goal_radius: 0.045
-  work_z_bounds: [0.415, 0.58]
+    initial_center: [0.0, 0.77, 0.40]
+    size: [0.07, 0.07, 0.08]
+  goal_center: [0.0, 0.815, 0.40]
+  goal_radius: 0.035
+  work_z_bounds: [0.415, 0.54]
   route:
-    # All routing gates remain inside the 1 m arm's reach.  The high-before
-    # point biases lateral motion first; the high-after point lies around the
-    # obstacle side rather than above its center.
-    side_x: 0.54
-    before_y: 0.16
-    after_y: 0.59
-    # First move laterally while the arm remains above the obstacle;
-    # descending early makes the arm body cut through the box even when the
-    # endpoint itself is outside it.
-    high_z: 0.82
-    after_high_z: 0.57
-    side_low_z: 0.43
-    contact_z: 0.4225
-    # The fixed Koopman expert has roughly 5--7 cm steady tracking error for
-    # these large transients. This tolerance is used only for the three safe
-    # routing gates; actual cube contact and final success use their own tight
-    # geometric thresholds.
-    waypoint_tolerances: [0.060, 0.100, 0.080]
+    # The box is only 10 x 15 x 5 cm.  A 16 cm lateral gate leaves ample tip
+    # clearance while all four targets remain in the certified SAC workspace.
+    side_x: 0.16
+    before_y: 0.50
+    after_y: 0.71
+    high_z: 0.54
+    after_high_z: 0.50
+    side_low_z: 0.45
+    # Keep the contact reference inside the low-level SAC workspace. The
+    # 24 mm tip shell still overlaps the cube's 0.44 m top at z=0.445 m.
+    contact_z: 0.445
+    waypoint_tolerances: [0.040, 0.040, 0.025]
   contact:
     tip_radius: 0.024
     margin: 0.010
@@ -108,8 +102,8 @@ visual_scene:
     body_rgba: [0.50, 0.50, 0.50, 1.0]
     detail_rgba: [0.025, 0.025, 0.025, 1.0]
   camera:
-    look_at: [0.0, 0.42, 0.45]
-    distance: 1.75
+    look_at: [0.0, 0.62, 0.40]
+    distance: 1.55
     azimuth_start: 145.0
     azimuth_end: 35.0
     elevation_start: -22.0
@@ -118,26 +112,26 @@ visual_scene:
   - name: table
     role: support
     asset: table
-    position: [0.0, 0.5, 0.195]
+    position: [0.0, 0.64, 0.18]
     rotation: [0.0, 0.0, 0.0]
-    size: [1.2, 0.6, 0.39]
+    size: [1.1, 0.44, 0.36]
     rgba: [0.72, 0.72, 0.70, 1.0]
   - name: fixed_obstacle
     role: obstacle
     asset: plasticbox0
-    position: [0.0, 0.46, 0.39]
+    position: [0.0, 0.61, 0.36]
     rotation: [0.0, 0.0, 0.0]
-    size: [0.30, 0.16, 0.20]
+    size: [0.10, 0.15, 0.05]
     rgba: [0.92, 0.28, 0.12, 1.0]
   - name: push_target
     role: target
     asset: rubikscube0
-    position: [0.0, 0.64, 0.39]
+    position: [0.0, 0.77, 0.36]
     rotation: [0.0, 0.0, 0.0]
-    size: [0.065, 0.065, 0.065]
+    size: [0.07, 0.07, 0.08]
     rgba: [0.10, 0.55, 0.95, 1.0]
   goal:
-    position: [0.0, 0.74, 0.394]
-    radius: 0.045
+    position: [0.0, 0.815, 0.364]
+    radius: 0.035
     height: 0.004
     rgba: [0.12, 0.90, 0.28, 0.72]
