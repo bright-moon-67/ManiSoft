@@ -1,0 +1,31 @@
+# Obstacle-free scene for the raised-base arch manipulation posture.
+# The robot is mounted above the table so it can begin upright, arch over the
+# table edge, and finish with its terminal section pointing almost vertically
+# downward.  Dynamics and the original 45-D Koopman physical state are
+# unchanged; only the world-space mounting height differs.
+backend:
+  dt: 0.0002
+  enable_damping: true
+  enable_friction: false
+  enable_gravity: true
+  fix_robot_end: true
+  type: ElasticaBackend
+environment:
+  max_step: 240000
+  update_interval: 100
+renderer: null
+softrobot:
+  asset: softrobot
+  size: [-1, -0.8]
+  damping_constant: 1
+  density: 1000
+  direction: [0, 0, 1]
+  length: 1
+  normal: [1, 0, 0]
+  num_elements: 20
+  poisson_ratio: 0.5
+  radius: 0.05
+  start: [0, 0, 0.75]
+  youngs_modulus: 10000000.0
+  gripper: null
+objects: []
