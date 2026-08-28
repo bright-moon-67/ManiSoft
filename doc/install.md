@@ -3,10 +3,14 @@
 # Installation
 
 ```bash
-git clone https://github.com/buaa-colalab/ManiSoft.git
+git clone --branch acmpc-integration --recurse-submodules \
+  https://github.com/bright-moon-67/ManiSoft.git
 cd ManiSoft
-git submodule update --init --recursive
 ```
+
+These instructions describe the AC-MPC-compatible fork. The upstream
+`buaa-colalab/ManiSoft` default branch is not a drop-in replacement for this
+integration branch.
 
 ## Conda Environment
 
@@ -14,9 +18,6 @@ git submodule update --init --recursive
 conda create -n manisoft python=3.11
 conda activate manisoft
 pip install -e .
-
-# Apply the canonical compatibility patch to the pinned submodule.
-git -C third_party/pyelastica apply ../../patches/pyelastica_local.patch
 
 # Install third-party dependencies without replacing ManiSoft's tested pins.
 pip install --no-deps -e third_party/pyelastica -e third_party/liegroups
@@ -60,26 +61,29 @@ rm assets.tar
 
 ## Notes: PyElastica Compatibility Patch
 
-This branch intentionally retains two copies of the same PyElastica patch:
+The pinned PyElastica commit `4084bdaf0438c85b60d4127c287d24d14e80be11`
+already contains the two compatibility fixes required by ManiSoft. **Do not
+run `git apply` after a normal recursive clone.** Doing so fails because the
+patch is already present.
 
-- `patches/pyelastica_local.patch` is the canonical copy used by these
-  installation instructions;
+This branch retains two copies of the historical patch for auditing and for
+reconstructing an older submodule commit:
+
+- `patches/pyelastica_local.patch` is the canonical archive copy;
 - `third_party/pyelastica.patch` is a compatibility mirror retained for older
   scripts and references.
 
-The two files must remain byte-for-byte identical. Choose either path, but
-apply only one of them; applying both means applying the same patch twice.
-The patch is tied to the pinned `third_party/pyelastica` submodule and makes
-exactly two compatibility changes:
+The two files must remain byte-for-byte identical. They make exactly two
+compatibility changes:
 
 1. convert mesh face normals to `float64` before the JIT-backed calculation;
 2. skip PyElastica's contact-order validity check used by ManiSoft's custom
    rod/mesh contact implementation.
 
 Do not install a separate `elastica` wheel or make additional manual edits.
-After applying the patch, top-level `git status` showing modified content in
-`third_party/pyelastica` is expected. The patch must be applied only once. If
-unsure, the following command succeeds when it is already applied:
+After a normal installation, the top-level repository and submodules should
+remain clean. The following read-only check succeeds when the pinned submodule
+already contains the archived patch:
 
 ```bash
 git -C third_party/pyelastica apply --reverse --check \
