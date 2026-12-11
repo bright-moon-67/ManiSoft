@@ -22,11 +22,16 @@ from manisoft.utils import (
 )
 
 
-# Cover the complete action range that the downstream MPC can actually apply.
-# Keeping collection and control at |u| <= 0.30 avoids training on unreachable
-# configurations while balancing the interior and boundary of that range.
-AMPLITUDE_LEVELS = np.array([0.05, 0.10, 0.15, 0.20, 0.25, 0.30])
-AMPLITUDE_PROBABILITIES = np.array([0.15, 0.15, 0.20, 0.20, 0.15, 0.15])
+# Collect the requested absolute action range.  The current run intentionally
+# extends beyond the historical MPC limit so the boundary behavior is present
+# in the raw dataset.
+ACTION_LIMIT = 0.50
+AMPLITUDE_LEVELS = np.array(
+    [0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50]
+)
+AMPLITUDE_PROBABILITIES = np.array(
+    [0.08, 0.10, 0.12, 0.15, 0.15, 0.15, 0.10, 0.08, 0.05, 0.02]
+)
 MODE_WEIGHTS = np.array([1.0, 0.8, 0.6, 0.35, 0.2, 0.12])
 AXIS_WEIGHTS = np.array([1.0, 1.0, 0.65])
 
@@ -45,7 +50,8 @@ ACTION_RATE_HISTOGRAM_EDGES = np.array(
     [0.0, 0.002, 0.005, 0.010, 0.020, 0.040, 0.060, 0.080, 0.100001]
 )
 ACTION_MAGNITUDE_HISTOGRAM_EDGES = np.array(
-    [0.0, 0.025, 0.050, 0.100, 0.150, 0.200, 0.250, 0.300001]
+    [0.0, 0.025, 0.050, 0.100, 0.150, 0.200, 0.250, 0.300,
+     0.350, 0.400, 0.450, 0.500001]
 )
 
 # Supplemental coverage for the failure region observed with unconstrained
@@ -54,10 +60,10 @@ ACTION_MAGNITUDE_HISTOGRAM_EDGES = np.array(
 # applies its fast reversals around zero, so it does not identify this joint
 # action-magnitude/action-rate region.
 TARGETED_ACTION_MAGNITUDE_LEVELS = np.array(
-    [0.10, 0.15, 0.20, 0.25, 0.30]
+    [0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50]
 )
 TARGETED_ACTION_MAGNITUDE_PROBABILITIES = np.array(
-    [0.10, 0.20, 0.30, 0.25, 0.15]
+    [0.05, 0.08, 0.12, 0.15, 0.18, 0.15, 0.12, 0.10, 0.05]
 )
 TARGETED_ACTION_RATE_LEVELS = np.array(
     [0.010, 0.020, 0.040, 0.060, 0.080, 0.100]
@@ -69,8 +75,7 @@ TARGETED_ACTION_RATE_PROBABILITIES = np.array(
 # Workspace collection deliberately spans a wider but still controlled range
 # of per-frame action changes than the original smooth ``coverage`` profile.
 # Slow ramps and constant holds supply near-equilibrium/low-speed transitions;
-# the sparse 0.02--0.04 tail excites faster dynamics without changing the
-# downstream MPC-compatible absolute action box.
+# the sparse 0.02--0.04 tail excites faster dynamics.
 WORKSPACE_ACTION_RATE_LEVELS = np.array([0.002, 0.005, 0.010, 0.020, 0.040])
 WORKSPACE_ACTION_RATE_PROBABILITIES = np.array([0.15, 0.25, 0.30, 0.20, 0.10])
 WORKSPACE_TRANSFER_SPEED_LEVELS = np.array([0.05, 0.10, 0.20, 0.35])
@@ -241,7 +246,7 @@ def random_spatial_action(
     if raw_peak <= 0:
         raise RuntimeError("sampled an identically zero action anchor")
     action *= peak_amplitude / raw_peak
-    return np.clip(action, -0.30, 0.30)
+    return np.clip(action, -ACTION_LIMIT, ACTION_LIMIT)
 
 
 def coverage_actions(
@@ -318,8 +323,8 @@ def coverage_actions(
         perturbation[-1] = 0.0
         actions[cursor:stop + 1] = np.clip(
             current + perturbation,
-            -0.30,
-            0.30,
+            -ACTION_LIMIT,
+            ACTION_LIMIT,
         )
         cursor = stop
         if cursor >= num_steps - 1:
@@ -420,7 +425,7 @@ def rate_coverage_actions(
         )
 
     actions[0] = 0.0
-    return np.clip(actions, -0.30, 0.30).astype(np.float32)
+    return np.clip(actions, -ACTION_LIMIT, ACTION_LIMIT).astype(np.float32)
 
 
 def targeted_rate_coverage_actions(
@@ -433,7 +438,8 @@ def targeted_rate_coverage_actions(
     Each macro segment slowly reaches a non-zero action anchor, lets the
     system settle, applies several isolated one-step rate probes around that
     anchor, and then slowly recovers to zero.  Convex interpolation between
-    valid spatial actions makes every requested probe obey ``|u| <= 0.30``
+    valid spatial actions makes every requested probe obey
+    ``|u| <= ACTION_LIMIT``
     without clipping away its requested ``max |delta u|``.
 
     This profile is intended as a supplemental dataset for the observed
@@ -545,7 +551,7 @@ def targeted_rate_coverage_actions(
         append_hold(0.50, 1.50)
 
     actions[0] = 0.0
-    return np.clip(actions, -0.30, 0.30).astype(np.float32)
+    return np.clip(actions, -ACTION_LIMIT, ACTION_LIMIT).astype(np.float32)
 
 
 def load_workspace_anchor_library(
@@ -577,8 +583,10 @@ def load_workspace_anchor_library(
         raise ValueError("workspace anchor library is empty")
     if not np.all(np.isfinite(actions)) or not np.all(np.isfinite(positions)):
         raise ValueError("workspace anchor library contains NaN or Inf")
-    if np.max(np.abs(actions)) > 0.300001:
-        raise ValueError("workspace anchor library violates |u| <= 0.30")
+    if np.max(np.abs(actions)) > ACTION_LIMIT + 1e-6:
+        raise ValueError(
+            f"workspace anchor library violates |u| <= {ACTION_LIMIT:.2f}"
+        )
     return actions, positions, voxel_indices
 
 
@@ -716,8 +724,8 @@ def workspace_coverage_actions(
                 )
                 local_target = np.clip(
                     anchor + direction * (local_amplitude / direction_peak),
-                    -0.30,
-                    0.30,
+                    -ACTION_LIMIT,
+                    ACTION_LIMIT,
                 )
                 append_one_step(local_target)
                 append_hold(0.10, 0.35)
@@ -738,7 +746,7 @@ def workspace_coverage_actions(
         append_hold(0.2, 0.8)
 
     actions[0] = 0.0
-    actions = np.clip(actions, -0.30, 0.30)
+    actions = np.clip(actions, -ACTION_LIMIT, ACTION_LIMIT)
     generated_rates = np.max(
         np.abs(np.diff(actions.reshape(num_steps, -1), axis=0)), axis=1
     )
@@ -1003,7 +1011,7 @@ def table_plane_actions(
         append_hold(hold_seconds_min, hold_seconds_max)
 
     actions[0] = 0.0
-    actions = np.clip(actions, -0.30, 0.30)
+    actions = np.clip(actions, -ACTION_LIMIT, ACTION_LIMIT)
     generated_rates = np.max(
         np.abs(np.diff(actions.reshape(num_steps, -1), axis=0)), axis=1
     )
@@ -1034,7 +1042,7 @@ def generate_actions(
     - "rate_coverage": isolated pulses and recovery segments spanning
       max |delta u| from 0.002 to 0.10 around the successful MPC range.
     - "targeted_rate_coverage": isolated 0.01--0.10 rate probes around
-      non-zero 0.10--0.30 action anchors for targeted OOD supplementation.
+      non-zero 0.10--0.50 action anchors for targeted OOD supplementation.
     - "workspace": z-stratified safe anchors, speed-aware global transfers,
       and local one-step probes spanning max |delta u|=0.005--0.04.
     - "table_plane": enter a low task band once, then traverse near-height
@@ -1218,7 +1226,7 @@ def parse_args() -> argparse.Namespace:
             "isolated pulses followed by recovery, covering "
             "max |delta u|=0.002...0.10 for unconstrained BC-KMPC), "
             "'targeted_rate_coverage' (isolated max |delta u|=0.01...0.10 "
-            "probes around non-zero |u|=0.10...0.30 anchors for targeted "
+            "probes around non-zero |u|=0.10...0.50 anchors for targeted "
             "OOD supplementation), 'workspace' (uniform reachable-voxel "
             "anchors with max |delta u|=0.002...0.04), "
             "'table_plane' (sustained low-height lateral motion between "
@@ -1549,7 +1557,7 @@ def main() -> None:
                 ),
                 "action_shape": [6, 3],
                 "action_dim": 18,
-                "absolute_action_limit": 0.30,
+                "absolute_action_limit": ACTION_LIMIT,
                 "muscle_torque_scale": args.muscle_torque_scale,
                 "physics_dt": physics_dt,
                 "physics_hz": 1.0 / physics_dt,
@@ -1614,12 +1622,12 @@ def main() -> None:
                     "coverage uses randomized minimum-jerk transfers, dwells "
                     "and local multisines; rate_coverage uses controlled "
                     "isolated low-amplitude pulses; targeted_rate_coverage "
-                    "uses isolated rate probes around non-zero 0.10...0.30 "
+                    "uses isolated rate probes around non-zero 0.10...0.50 "
                     "anchors; workspace uses z-stratified reachable-voxel "
                     "anchors, speed-aware transfers, and local 0.005...0.04 "
                     "rate probes; table_plane stays near the table and moves "
                     "between near-height lateral neighbors. All actions obey "
-                    "|u|<=0.30"
+                    f"|u|<={ACTION_LIMIT:.2f}"
                 ),
                 "valid_prefix_policy": {
                     "enabled_for": [
@@ -1698,9 +1706,9 @@ def main() -> None:
             table_plane_bounds=table_plane_bounds,
         )
         episode_peak_amplitude = float(np.max(np.abs(actions)))
-        if episode_peak_amplitude > 0.300001:
+        if episode_peak_amplitude > ACTION_LIMIT + 1e-6:
             raise RuntimeError(
-                "generated action exceeds downstream MPC limit 0.30: "
+                f"generated action exceeds collection limit {ACTION_LIMIT:.2f}: "
                 f"{episode_peak_amplitude}"
             )
         states = np.empty(
