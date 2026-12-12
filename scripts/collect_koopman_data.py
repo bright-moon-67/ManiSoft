@@ -5,9 +5,11 @@ import gc
 import hashlib
 import json
 import time
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 from manisoft.backend.base import SoftRobotState
 from manisoft.envs import VisionLanguageManipulationEnvironment
@@ -25,12 +27,14 @@ from manisoft.utils import (
 # Collect the requested absolute action range.  The current run intentionally
 # extends beyond the historical MPC limit so the boundary behavior is present
 # in the raw dataset.
-ACTION_LIMIT = 0.50
+ACTION_LIMIT = 1.0
 AMPLITUDE_LEVELS = np.array(
-    [0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50]
+    [0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50,
+     0.60, 0.70, 0.80, 0.90, ACTION_LIMIT]
 )
 AMPLITUDE_PROBABILITIES = np.array(
-    [0.08, 0.10, 0.12, 0.15, 0.15, 0.15, 0.10, 0.08, 0.05, 0.02]
+    [0.064, 0.080, 0.096, 0.120, 0.120, 0.120, 0.080, 0.064, 0.040,
+     0.016, 0.060, 0.050, 0.040, 0.030, 0.020]
 )
 MODE_WEIGHTS = np.array([1.0, 0.8, 0.6, 0.35, 0.2, 0.12])
 AXIS_WEIGHTS = np.array([1.0, 1.0, 0.65])
@@ -51,7 +55,8 @@ ACTION_RATE_HISTOGRAM_EDGES = np.array(
 )
 ACTION_MAGNITUDE_HISTOGRAM_EDGES = np.array(
     [0.0, 0.025, 0.050, 0.100, 0.150, 0.200, 0.250, 0.300,
-     0.350, 0.400, 0.450, 0.500001]
+     0.350, 0.400, 0.450, 0.500, 0.60, 0.70, 0.80, 0.90,
+     ACTION_LIMIT + 1e-6]
 )
 
 # Supplemental coverage for the failure region observed with unconstrained
@@ -60,10 +65,12 @@ ACTION_MAGNITUDE_HISTOGRAM_EDGES = np.array(
 # applies its fast reversals around zero, so it does not identify this joint
 # action-magnitude/action-rate region.
 TARGETED_ACTION_MAGNITUDE_LEVELS = np.array(
-    [0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50]
+    [0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50,
+     0.60, 0.70, 0.80, 0.90, ACTION_LIMIT]
 )
 TARGETED_ACTION_MAGNITUDE_PROBABILITIES = np.array(
-    [0.05, 0.08, 0.12, 0.15, 0.18, 0.15, 0.12, 0.10, 0.05]
+    [0.0325, 0.052, 0.078, 0.0975, 0.117, 0.0975, 0.078, 0.065, 0.0325,
+     0.09, 0.08, 0.07, 0.06, 0.05]
 )
 TARGETED_ACTION_RATE_LEVELS = np.array(
     [0.010, 0.020, 0.040, 0.060, 0.080, 0.100]
@@ -286,8 +293,9 @@ def coverage_actions(
             )
             target = random_spatial_action(rng, peak)
 
-        stop = segment_stop((6.0, 20.0))
-        alpha = np.linspace(0.0, 1.0, stop - cursor + 1)
+        planned_steps = max(2, round(rng.uniform(6.0, 20.0) / control_dt))
+        stop = min(num_steps - 1, cursor + planned_steps)
+        alpha = np.arange(stop - cursor + 1) / planned_steps
         blend = minimum_jerk(alpha)[:, None, None]
         actions[cursor:stop + 1] = (
             (1.0 - blend) * current + blend * target
@@ -1042,7 +1050,7 @@ def generate_actions(
     - "rate_coverage": isolated pulses and recovery segments spanning
       max |delta u| from 0.002 to 0.10 around the successful MPC range.
     - "targeted_rate_coverage": isolated 0.01--0.10 rate probes around
-      non-zero 0.10--0.50 action anchors for targeted OOD supplementation.
+      non-zero 0.10--1.0 action anchors for targeted OOD supplementation.
     - "workspace": z-stratified safe anchors, speed-aware global transfers,
       and local one-step probes spanning max |delta u|=0.005--0.04.
     - "table_plane": enter a low task band once, then traverse near-height
@@ -1130,6 +1138,354 @@ def generate_actions(
     return actions.astype(np.float32)
 
 
+TIP_ROTATION = slice(33, 39)
+TIP_VELOCITY = slice(39, 42)
+TIP_ANGULAR_VELOCITY = slice(42, 45)
+SPEED_EDGES = np.array([0.025, 0.10, 0.25])
+ANGULAR_SPEED_EDGES = np.array([0.10, 0.50, 1.0])
+MAGNITUDE_EDGES = np.array([0.10, 0.30, 0.40, 0.50, 0.75, 0.90])
+RATE_EDGES = np.array([0.005, 0.02, 0.04, 0.06, 0.08, 0.10])
+BIN_TOLERANCE = 1e-7
+
+
+def position_voxels(positions: np.ndarray, size: float) -> np.ndarray:
+    return np.floor(positions / size).astype(np.int64)
+
+
+def tip_pose_bins(states: np.ndarray) -> np.ndarray:
+    columns = states[..., TIP_ROTATION].reshape(-1, 2, 3)
+    first, second = columns[:, 0], columns[:, 1]
+    matrices = np.stack((first, second, np.cross(first, second)), axis=-1)
+    angles = Rotation.from_matrix(matrices).as_rotvec()
+    return np.floor(angles / (np.pi / 4) + 0.5).astype(np.int64)
+
+
+def velocity_bins(velocities: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    speed = np.linalg.norm(velocities, axis=1)
+    axes = np.abs(velocities).argmax(axis=1)
+    negative = velocities[np.arange(len(velocities)), axes] < 0.0
+    directions = np.where(speed < SPEED_EDGES[0], 0, 1 + 2 * axes + negative)
+    return np.searchsorted(SPEED_EDGES, speed, side="right"), directions
+
+
+def disjoint_window_keys(keys: list[tuple], history: int, rollout: int):
+    """Count well-separated windows within each bin, including isolated probes."""
+    last_center = {}
+    span = history + rollout - 1
+    for index in range(history - 1, len(keys) - rollout + 1):
+        key = keys[index]
+        if index - last_center.get(key, -span) >= span:
+            last_center[key] = index
+            yield key
+
+
+class CoverageStatistics:
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.voxel_size = args.coverage_voxel_size
+        self.history = args.coverage_history_steps
+        self.rollout = args.coverage_rollout_steps
+        self.min_episodes = args.coverage_min_episodes
+        self.min_windows = args.coverage_min_windows
+        self.collection_conditions = {
+            "scenario_sha256": hashlib.sha256(args.config.read_bytes()).hexdigest(),
+            "control_hz": args.control_hz,
+            "absolute_action_limit": ACTION_LIMIT,
+            "muscle_torque_scale": args.muscle_torque_scale,
+            "min_tip_height": args.min_tip_height,
+            "no_tip_height_check": args.no_tip_height_check,
+            "max_tip_speed": args.max_tip_speed,
+            "max_tip_displacement": args.max_tip_displacement,
+        }
+        self.reference = set()
+        if args.coverage_reference is not None:
+            reference = json.loads(args.coverage_reference.read_text(encoding="utf-8"))
+            if reference["voxel_size_m"] != self.voxel_size:
+                raise ValueError("coverage reference uses a different voxel size")
+            if reference["collection_conditions"] != self.collection_conditions:
+                raise ValueError("coverage reference uses different simulation or filtering settings")
+            self.reference = {tuple(row["voxel"]) for row in reference["voxels"]}
+        self.frames = Counter()
+        self.episodes = Counter()
+        self.windows = Counter()
+        self.poses = Counter()
+        self.velocities = Counter()
+        self.joint = Counter()
+        self.joint_windows = Counter()
+        self.joint_episodes = Counter()
+        self.high_fast = Counter()
+        self.attempted_steps = 0
+
+    def add_episode(self, states: np.ndarray, actions: np.ndarray) -> None:
+        voxels = position_voxels(states[:, KOOPMAN_TIP_POSITION_SLICE], self.voxel_size)
+        regions = np.floor_divide(voxels, 2)
+        poses = tip_pose_bins(states)
+        speed_bins, directions = velocity_bins(states[:, TIP_VELOCITY])
+        angular_speed = np.linalg.norm(states[:, TIP_ANGULAR_VELOCITY], axis=1)
+        angular_bins = np.searchsorted(ANGULAR_SPEED_EDGES, angular_speed, side="right")
+        previous = np.vstack((np.zeros_like(actions[:1]), actions[:-1]))
+        previous_abs = np.abs(previous)
+        delta_abs = np.abs(actions - previous)
+        magnitude = previous_abs.max(axis=1)
+        rates = delta_abs.max(axis=1)
+        mag_bins = np.searchsorted(MAGNITUDE_EDGES, magnitude + BIN_TOLERANCE, side="right")
+        rate_bins = np.searchsorted(RATE_EDGES, rates + BIN_TOLERANCE, side="right")
+        high = magnitude >= MAGNITUDE_EDGES[1] - BIN_TOLERANCE
+        fast = rates >= RATE_EDGES[1] - BIN_TOLERANCE
+        same_channel = (
+            (previous_abs >= MAGNITUDE_EDGES[1] - BIN_TOLERANCE)
+            & (delta_abs >= RATE_EDGES[1] - BIN_TOLERANCE)
+        ).any(axis=1)
+        voxel_keys = [tuple(row) for row in voxels.tolist()]
+        joint = np.column_stack((regions, poses, speed_bins, directions,
+                                 angular_bins, mag_bins, rate_bins))
+        joint_keys = [tuple(row) for row in joint.tolist()]
+        self.frames.update(voxel_keys)
+        self.episodes.update(set(voxel_keys))
+        self.windows.update(disjoint_window_keys(voxel_keys, self.history, self.rollout))
+        self.poses.update(map(tuple, np.column_stack((voxels, poses)).tolist()))
+        self.velocities.update(map(tuple, np.column_stack((voxels, speed_bins,
+                                                          directions, angular_bins)).tolist()))
+        self.joint.update(joint_keys)
+        self.joint_episodes.update(set(joint_keys))
+        self.joint_windows.update(disjoint_window_keys(joint_keys, self.history, self.rollout))
+        self.high_fast["transitions"] += int(np.count_nonzero(high & fast))
+        self.high_fast["same_channel_transitions"] += int(np.count_nonzero(same_channel))
+        self.high_fast["moving_transitions"] += int(np.count_nonzero(high & fast & (speed_bins > 0)))
+        self.high_fast["above_previous_limit_transitions"] += int(
+            np.count_nonzero((magnitude > 0.50 + BIN_TOLERANCE) & fast)
+        )
+        self.high_fast["episodes"] += int(np.any(high & fast))
+
+    def report(self) -> dict:
+        adequate = {voxel for voxel in self.frames
+                    if self.episodes[voxel] >= self.min_episodes
+                    and self.windows[voxel] >= self.min_windows}
+        reference_counts = [self.episodes[voxel] for voxel in self.reference or self.frames]
+        percentiles = (np.percentile(reference_counts, [10, 50, 90]).tolist()
+                       if reference_counts else [])
+        high_fast_bins = sum(key[-2] >= 2 and key[-1] >= 2 for key in self.joint)
+        return {
+            "voxel_size_m": self.voxel_size,
+            "coarse_region_size_m": 2 * self.voxel_size,
+            "collection_conditions": self.collection_conditions,
+            "attempted_control_steps": self.attempted_steps,
+            "saved_transitions": self.frames.total(),
+            "occupied_voxels": len(self.frames),
+            "adequate_voxels": len(adequate),
+            "voxel_episode_count_p10_p50_p90": percentiles,
+            "reference_voxels": len(self.reference),
+            "reference_visited_fraction": (len(self.frames.keys() & self.reference) / len(self.reference)
+                                           if self.reference else None),
+            "reference_adequate_fraction": (len(adequate & self.reference) / len(self.reference)
+                                            if self.reference else None),
+            "new_voxels_outside_reference": (len(self.frames.keys() - self.reference)
+                                             if self.reference else None),
+            "voxel_pose_bins": len(self.poses),
+            "voxel_velocity_bins": len(self.velocities),
+            "joint_bins": len(self.joint),
+            "joint_bins_with_disjoint_windows": len(self.joint_windows),
+            "adequate_joint_bins": sum(
+                count >= self.min_windows and self.joint_episodes[key] >= self.min_episodes
+                for key, count in self.joint_windows.items()
+            ),
+            "high_fast_joint_bins": high_fast_bins,
+            "high_fast_joint_bins_with_disjoint_windows": sum(
+                key[-2] >= 2 and key[-1] >= 2 for key in self.joint_windows
+            ),
+            "high_fast": dict(self.high_fast),
+            "history_steps": self.history,
+            "rollout_steps": self.rollout,
+            "min_episodes": self.min_episodes,
+            "min_disjoint_windows": self.min_windows,
+            "voxels": [{"voxel": key, "frames": count, "episodes": self.episodes[key],
+                        "disjoint_windows": self.windows[key]}
+                       for key, count in sorted(self.frames.items())],
+            "joint_bin_edges": {"speed_m_s": SPEED_EDGES.tolist(),
+                                "angular_speed_rad_s": ANGULAR_SPEED_EDGES.tolist(),
+                                "previous_action_max_abs": MAGNITUDE_EDGES.tolist(),
+                                "action_rate_max_abs": RATE_EDGES.tolist(),
+                                "pose_rotvec_bin_degrees": 45},
+            "joint_bin_columns": ["region_x", "region_y", "region_z", "pose_x", "pose_y",
+                                  "pose_z", "speed", "direction", "angular_speed",
+                                  "previous_magnitude", "action_rate"],
+            "joint_count_columns": ["frames", "episodes", "disjoint_windows"],
+            "velocity_direction_bins": ["stationary", "+x", "-x", "+y", "-y", "+z", "-z"],
+            "joint_occupancy": [[*key, count, self.joint_episodes[key], self.joint_windows[key]]
+                                for key, count in sorted(self.joint.items())],
+        }
+
+
+class AdaptiveCoverage:
+    """Choose the next action segment from the latest measured arm state."""
+
+    def __init__(self, rng: np.random.Generator, dt: float,
+                 statistics: CoverageStatistics) -> None:
+        self.rng = rng
+        self.dt = dt
+        self.stats = statistics
+        self.anchors = defaultdict(list)
+        self.attempts = Counter()
+        self.segment_counts = Counter()
+        self.rate_attempts = Counter()
+        self.pending_rate = None
+        self.pending_moving_probe = False
+
+    def register_anchor(self, position: np.ndarray, action: np.ndarray,
+                        state: np.ndarray | None = None) -> None:
+        voxel = tuple(position_voxels(position, self.stats.voxel_size).tolist())
+        anchors = self.anchors[voxel]
+        if state is None:
+            if len(anchors) < 6:
+                anchors.append((position.copy(), action.copy(), None))
+            return
+        # One exemplar per measured pose and mid-body position bin.
+        pose = tuple(tip_pose_bins(state[None, :])[0])
+        mid = tuple(position_voxels(state[15:18], self.stats.voxel_size))
+        signature = (pose, mid)
+        if any(signature == item[2] for item in anchors):
+            return
+        if len(anchors) == 6:
+            unknown = next((i for i, item in enumerate(anchors) if item[2] is None), None)
+            if unknown is None:
+                return
+            anchors.pop(unknown)
+        anchors.append((position.copy(), action.copy(), signature))
+
+    def add_episode(self, states: np.ndarray, actions: np.ndarray) -> None:
+        speeds = np.linalg.norm(states[:, TIP_VELOCITY], axis=1)
+        angular = np.linalg.norm(states[:, TIP_ANGULAR_VELOCITY], axis=1)
+        rates = np.abs(np.diff(actions, axis=0, prepend=np.zeros_like(actions[:1]))).max(axis=1)
+        anchor_mask = (speeds < 0.025) & (angular < 0.10) & (rates < 0.005)
+        indices = np.flatnonzero(anchor_mask)
+        for index in indices[::max(1, round(0.20 / self.dt))]:
+            state = states[index]
+            self.register_anchor(state[KOOPMAN_TIP_POSITION_SLICE],
+                                 actions[index].reshape(6, 3), state)
+
+    def transition(self, previous: np.ndarray, target: np.ndarray,
+                   seconds: float, remaining: int, max_delta: float = 0.008,
+                   fraction: float = 1.0) -> np.ndarray:
+        difference = target - previous
+        length = max(1, round(seconds / self.dt),
+                     int(np.ceil(1.875 * np.abs(difference).max() / max_delta)))
+        executed_steps = min(max(1, round(length * fraction)), remaining)
+        progress = np.arange(1, executed_steps + 1) / length
+        return previous + minimum_jerk(progress)[:, None, None] * difference
+
+    def sample_anchor(self, peak: float) -> np.ndarray:
+        # Vary the spatial frequency and twist independently of the tilt axes.
+        modes = self.rng.normal(size=(6, 3)) * np.sqrt(MODE_WEIGHTS[:, None])
+        if self.rng.random() < 0.35:
+            mode, axis = self.rng.integers(6), self.rng.integers(3)
+            modes[mode, axis] += self.rng.choice([-1.0, 1.0]) * 2.0
+        action = spatial_basis() @ modes
+        return action * (peak / np.abs(action).max())
+
+    def probe(self, action: np.ndarray, rate: float, remaining: int) -> np.ndarray:
+        flat = action.ravel()
+        strong_channel = int(np.argmax(np.abs(flat)))
+        if self.rng.random() < 0.5:
+            direction = np.zeros(18)
+        else:
+            direction = random_spatial_action(self.rng, ACTION_LIMIT).ravel()
+            direction *= 0.5 / np.max(np.abs(direction))
+        sign = np.sign(flat[strong_channel])
+        outward = abs(flat[strong_channel]) + rate <= ACTION_LIMIT
+        direction[strong_channel] = sign if outward and self.rng.random() < 0.5 else -sign
+        headroom = np.where(direction >= 0.0, ACTION_LIMIT - flat, ACTION_LIMIT + flat)
+        # Preserve the chosen channel's requested change; bound the other directions.
+        delta = np.sign(direction) * np.minimum(rate * np.abs(direction), headroom)
+        target = (flat + delta).reshape(6, 3)
+        hold = np.repeat(target[None, :, :], min(remaining, max(2, round(0.16 / self.dt))), axis=0)
+        recover = self.transition(target, action, 0.30, remaining - len(hold))
+        return np.concatenate((hold, recover))
+
+    def finish_probe(self, previous: np.ndarray, speed: float, remaining: int) -> np.ndarray:
+        if self.pending_moving_probe and speed < SPEED_EDGES[0]:
+            # Keep a loaded channel while using the other channels to build
+            # velocity. Observe the resulting speed before firing the probe.
+            self.pending_moving_probe = False
+            direction = self.sample_anchor(0.15)
+            direction.ravel()[np.abs(previous).argmax()] = 0.0
+            target = np.clip(previous + direction, -ACTION_LIMIT, ACTION_LIMIT)
+            self.segment_counts["probe_moving_lead_in"] += 1
+            return self.transition(previous, target, 0.65, remaining, fraction=0.65)
+
+        rate, self.pending_rate = self.pending_rate, None
+        self.pending_moving_probe = False
+        self.rate_attempts[rate] += 1
+        self.segment_counts["probe"] += 1
+        if speed >= SPEED_EDGES[0]:
+            self.segment_counts["probe_while_moving"] += 1
+        return self.probe(previous, rate, remaining)
+
+    def plan(self, state: np.ndarray, previous: np.ndarray, remaining: int) -> np.ndarray:
+        tip = state[KOOPMAN_TIP_POSITION_SLICE]
+        speed = np.linalg.norm(state[TIP_VELOCITY])
+        if self.pending_rate is not None:
+            return self.finish_probe(previous, speed, remaining)
+
+        phase = str(self.rng.choice(("explore", "settle", "transit", "probe"),
+                                    p=(0.20, 0.30, 0.30, 0.20)))
+        if phase == "probe":
+            rates = TARGETED_ACTION_RATE_LEVELS[1:]
+            weights = np.array([1.0 / (1 + self.rate_attempts[value]) for value in rates])
+            self.pending_rate = float(self.rng.choice(rates, p=weights / weights.sum()))
+            self.pending_moving_probe = self.rng.random() < 0.65
+            if np.abs(previous).max() >= 0.32:
+                return self.finish_probe(previous, speed, remaining)
+            peak = float(self.rng.choice([0.40, 0.45, 0.50, 0.60, 0.75, 0.90, ACTION_LIMIT]))
+            fraction = 0.80 if self.pending_moving_probe else 1.0
+            self.segment_counts["probe_entry"] += 1
+            return self.transition(previous, self.sample_anchor(peak),
+                                   2.0, remaining, max_delta=0.006, fraction=fraction)
+
+        target = None
+        desired_speed = float(self.rng.choice([0.045, 0.10, 0.18]))
+        if self.anchors and phase != "explore":
+            # Search a bounded candidate set even when the anchor library is large.
+            keys = list(self.anchors)
+            candidates = self.rng.choice(len(keys), size=min(32, len(keys)), replace=False)
+            ranked = []
+            for index in candidates:
+                voxel = keys[index]
+                anchors = self.anchors[voxel]
+                position, action, pose = anchors[int(self.rng.integers(len(anchors)))]
+                distance = float(np.linalg.norm(position - tip))
+                if phase == "transit" and distance < self.stats.voxel_size:
+                    continue
+                direction = velocity_bins((position - tip)[None, :] * 10)[1][0]
+                observed = sum(self.stats.velocities[(*voxel, band, direction, angular)]
+                               for band in range(1, 4) for angular in range(4))
+                score = (1 + self.stats.episodes[voxel]
+                         + self.stats.windows[voxel] / self.stats.min_windows
+                         + self.attempts[voxel] + np.log1p(observed))
+                if phase == "settle" and pose is not None:
+                    score += np.log1p(self.stats.poses[(*voxel, *pose[0])])
+                ranked.append((score, distance, voxel, action))
+            if ranked:
+                weights = 1.0 / np.array([item[0] for item in ranked])
+                _, distance, voxel, target = ranked[int(self.rng.choice(
+                    len(ranked), p=weights / weights.sum()))]
+                self.attempts[voxel] += 1
+        if target is None:
+            peak = float(self.rng.choice(
+                [0.15, 0.25, 0.35, 0.45, 0.50, 0.60, 0.75, 0.90, ACTION_LIMIT],
+                p=[0.08, 0.11, 0.13, 0.13, 0.13, 0.13, 0.12, 0.10, 0.07],
+            ))
+            target = self.sample_anchor(peak)
+            distance = 0.30
+        duration = float(np.clip(1.875 * distance / desired_speed, 1.5, 4.0))
+        if speed > 0.20:
+            duration = max(duration, 3.0)
+        transfer = self.transition(previous, target, duration, remaining)
+        self.segment_counts[phase] += 1
+        if phase == "settle" and len(transfer) < remaining:
+            hold = min(remaining - len(transfer), round(0.65 / self.dt))
+            return np.concatenate((transfer, np.repeat(transfer[-1:], hold, axis=0)))
+        return transfer
+
+
 def create_environment(config_path: Path):
     """Create a non-rendering environment from the collection config."""
     configs = load_yaml(config_path)
@@ -1214,6 +1570,7 @@ def parse_args() -> argparse.Namespace:
             "targeted_rate_coverage",
             "workspace",
             "table_plane",
+            "adaptive_coverage",
             "balanced",
             "fast",
             "reference",
@@ -1226,11 +1583,13 @@ def parse_args() -> argparse.Namespace:
             "isolated pulses followed by recovery, covering "
             "max |delta u|=0.002...0.10 for unconstrained BC-KMPC), "
             "'targeted_rate_coverage' (isolated max |delta u|=0.01...0.10 "
-            "probes around non-zero |u|=0.10...0.50 anchors for targeted "
+            "probes around non-zero |u|=0.10...1.0 anchors for targeted "
             "OOD supplementation), 'workspace' (uniform reachable-voxel "
             "anchors with max |delta u|=0.002...0.04), "
             "'table_plane' (sustained low-height lateral motion between "
             "nearby safe anchors), "
+            "'adaptive_coverage' (select segments from measured pose and "
+            "coverage; optionally seed it with a workspace anchor library), "
             "'balanced' (slow waypoints + 0.1-1.5 Hz multisine), 'fast' "
             "(fast waypoints + 1-5 Hz multisine), 'reference' "
             "(5-20 s cycles matching the physical pressure collector), or "
@@ -1246,6 +1605,13 @@ def parse_args() -> argparse.Namespace:
             "required when --excitation workspace or table_plane is selected."
         ),
     )
+    parser.add_argument("--coverage-voxel-size", type=float, default=0.05)
+    parser.add_argument("--coverage-history-steps", type=int, default=10)
+    parser.add_argument("--coverage-rollout-steps", type=int, default=20)
+    parser.add_argument("--coverage-min-episodes", type=int, default=5)
+    parser.add_argument("--coverage-min-windows", type=int, default=20)
+    parser.add_argument("--coverage-reference", type=Path,
+                        help="Use the voxels of an independent coverage_report.json as the denominator.")
     parser.add_argument("--table-plane-z-min", type=float, default=0.44)
     parser.add_argument("--table-plane-z-max", type=float, default=0.60)
     parser.add_argument("--table-plane-x-min", type=float, default=-0.50)
@@ -1309,6 +1675,11 @@ def main() -> None:
     args = parse_args()
     if args.episodes <= 0:
         raise ValueError("episodes must be positive")
+    if not np.isfinite(args.coverage_voxel_size) or args.coverage_voxel_size <= 0:
+        raise ValueError("coverage-voxel-size must be finite and positive")
+    if min(args.coverage_history_steps, args.coverage_rollout_steps,
+           args.coverage_min_episodes, args.coverage_min_windows) < 1:
+        raise ValueError("coverage window lengths and minimum counts must be positive")
     if (
         args.episode_seconds <= 0
         or args.settle_seconds < 0
@@ -1366,7 +1737,10 @@ def main() -> None:
         <= args.table_plane_hold_seconds_max
     ):
         raise ValueError("invalid table-plane bounds")
-    if args.excitation in {"workspace", "table_plane"}:
+    needs_anchors = args.excitation in {"workspace", "table_plane"}
+    if needs_anchors or (
+        args.excitation == "adaptive_coverage" and args.workspace_anchor_file is not None
+    ):
         if args.workspace_anchor_file is None:
             raise ValueError(
                 "--workspace-anchor-file is required for "
@@ -1387,6 +1761,13 @@ def main() -> None:
     if num_steps < 2:
         raise ValueError("each episode must contain at least two transitions")
     control_dt = 1.0 / args.control_hz
+    coverage = CoverageStatistics(args)
+    adaptive = None
+    if args.excitation == "adaptive_coverage":
+        adaptive = AdaptiveCoverage(rng, control_dt, coverage)
+        if workspace_anchor_actions is not None:
+            for position, action in zip(workspace_anchor_positions, workspace_anchor_actions):
+                adaptive.register_anchor(position, action)
     viewer_interval = max(1, round(args.control_hz / args.viewer_fps))
     metadata = None
     episode_amplitudes = []
@@ -1528,9 +1909,7 @@ def main() -> None:
             metadata = {
                 "schema_version": 4,
                 "scenario_path": str(args.config.resolve()),
-                "scenario_sha256": hashlib.sha256(
-                    args.config.read_bytes()
-                ).hexdigest(),
+                "scenario_sha256": coverage.collection_conditions["scenario_sha256"],
                 "backend_type": configs["backend"]["type"],
                 "softrobot_parameters": {
                     key: configs["softrobot"][key]
@@ -1574,6 +1953,7 @@ def main() -> None:
                 "discarded_episodes": 0,
                 "termination_reason_counts": termination_reason_counts,
                 "saved_transitions": 0,
+                "coverage_report": "coverage_report.json",
                 "seed": args.seed,
                 "min_tip_height": args.min_tip_height,
                 "max_tip_speed": args.max_tip_speed,
@@ -1622,11 +2002,13 @@ def main() -> None:
                     "coverage uses randomized minimum-jerk transfers, dwells "
                     "and local multisines; rate_coverage uses controlled "
                     "isolated low-amplitude pulses; targeted_rate_coverage "
-                    "uses isolated rate probes around non-zero 0.10...0.50 "
+                    "uses isolated rate probes around non-zero 0.10...1.0 "
                     "anchors; workspace uses z-stratified reachable-voxel "
                     "anchors, speed-aware transfers, and local 0.005...0.04 "
                     "rate probes; table_plane stays near the table and moves "
-                    "between near-height lateral neighbors. All actions obey "
+                    "between near-height lateral neighbors; adaptive_coverage "
+                    "chooses segments using measured state and saved-episode coverage. "
+                    "All actions obey "
                     f"|u|<={ACTION_LIMIT:.2f}"
                 ),
                 "valid_prefix_policy": {
@@ -1635,6 +2017,7 @@ def main() -> None:
                         "targeted_rate_coverage",
                         "workspace",
                         "table_plane",
+                        "adaptive_coverage",
                     ],
                     "minimum_transitions": args.min_valid_prefix_steps,
                     "invalid_transition_included": False,
@@ -1691,26 +2074,25 @@ def main() -> None:
         elif initial_state.size != metadata["state_dim"]:
             raise ValueError("state dimension changed between episodes")
 
-        peak_amplitude = float(
-            rng.choice(AMPLITUDE_LEVELS, p=AMPLITUDE_PROBABILITIES)
-        )
-        actions = generate_actions(
-            rng,
-            num_steps,
-            control_dt,
-            peak_amplitude,
-            args.excitation,
-            workspace_anchor_actions=workspace_anchor_actions,
-            workspace_anchor_positions=workspace_anchor_positions,
-            workspace_voxel_indices=workspace_voxel_indices,
-            table_plane_bounds=table_plane_bounds,
-        )
-        episode_peak_amplitude = float(np.max(np.abs(actions)))
-        if episode_peak_amplitude > ACTION_LIMIT + 1e-6:
-            raise RuntimeError(
-                f"generated action exceeds collection limit {ACTION_LIMIT:.2f}: "
-                f"{episode_peak_amplitude}"
+        if adaptive is None:
+            peak_amplitude = float(
+                rng.choice(AMPLITUDE_LEVELS, p=AMPLITUDE_PROBABILITIES)
             )
+            actions = generate_actions(
+                rng, num_steps, control_dt, peak_amplitude, args.excitation,
+                workspace_anchor_actions=workspace_anchor_actions,
+                workspace_anchor_positions=workspace_anchor_positions,
+                workspace_voxel_indices=workspace_voxel_indices,
+                table_plane_bounds=table_plane_bounds,
+            )
+            if not np.isfinite(actions).all() or np.abs(actions).max() > ACTION_LIMIT + 1e-6:
+                raise RuntimeError("generated actions are non-finite or outside the collection limit")
+        else:
+            adaptive.pending_rate = None
+            adaptive.pending_moving_probe = False
+            actions = np.empty((num_steps, 6, 3), dtype=np.float32)
+            actions[0] = 0.0
+        segment_stop = 1
         states = np.empty(
             (num_steps, initial_state.size), dtype=np.float32
         )
@@ -1719,12 +2101,21 @@ def main() -> None:
         valid_steps = 0
         termination_reason = None
 
-        for step_index, flat_action in enumerate(actions):
+        for step_index in range(num_steps):
             frame_start = time.perf_counter()
-            action = flat_action.reshape(6, 3)
+            if adaptive is not None and step_index == segment_stop:
+                segment = adaptive.plan(current_state, actions[step_index - 1].astype(np.float64),
+                                        num_steps - step_index)
+                if (not np.isfinite(segment).all() or len(segment) == 0
+                        or np.abs(segment).max() > ACTION_LIMIT + 1e-6):
+                    raise RuntimeError("invalid adaptive action segment")
+                segment_stop += len(segment)
+                actions[step_index:segment_stop] = segment
+            action = actions[step_index].reshape(6, 3)
             muscle.set_activation(action)
             states[step_index] = current_state
             env.step_with_torque_callback(current_torque)
+            coverage.attempted_steps += 1
             _, soft_state = env.get_state(has_image=False)
             if not has_ground_clearance(
                 soft_state,
@@ -1773,6 +2164,7 @@ def main() -> None:
                 "targeted_rate_coverage",
                 "workspace",
                 "table_plane",
+                "adaptive_coverage",
             }
             and valid_steps >= args.min_valid_prefix_steps
         )
@@ -1815,6 +2207,9 @@ def main() -> None:
             action=saved_actions,
             next_state=saved_next_states,
         )
+        coverage.add_episode(saved_states, saved_actions)
+        if adaptive is not None:
+            adaptive.add_episode(saved_states, saved_actions)
 
         previous_actions = np.vstack(
             [np.zeros((1, 18), dtype=np.float32), saved_actions[:-1]]
@@ -1882,6 +2277,23 @@ def main() -> None:
         del muscle, env
         gc.collect()
 
+    report = coverage.report()
+    report["excitation"] = args.excitation
+    report["seed"] = args.seed
+    report["requested_control_steps"] = num_steps * args.episodes
+    report["termination_reason_counts"] = termination_reason_counts
+    report["action_rate_histogram_overflow"] = int(saved_transition_count - action_rate_histogram.sum())
+    if adaptive is not None:
+        report["adaptive"] = {
+            "anchor_voxels": len(adaptive.anchors),
+            "segment_counts": dict(adaptive.segment_counts),
+            "probe_rate_attempts": dict(adaptive.rate_attempts),
+            "target_attempts": [[*key, count] for key, count in sorted(adaptive.attempts.items())],
+        }
+    report_path = args.output_dir / "coverage_report.json"
+    pending_report_path = report_path.with_suffix(".json.tmp")
+    write_metadata(pending_report_path, report)
+    pending_report_path.replace(report_path)
     print(
         f"Done: {saved_transition_count} transitions in "
         f"{saved_episode_count} episodes ({full_episode_count} full, "
